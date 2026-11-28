@@ -19,8 +19,9 @@
 
 - Implemented the core: TCP listening-port discovery, port→PID→process resolution, and
   killing from an interactive picker. Merged as PR #1.
-- Fixed the Click option binding — `expose_value=False` removes the option from
-  `ctx.params` entirely, which is what the `--list` eager callback depends on.
+- Fixed the Click option binding — `expose_value=False` keeps the option out of
+  `ctx.params` so `main()` needs no parameter for it; the callback itself runs because
+  the option is `is_eager=True`.
 - Added the `pytest` suite, `Makefile`, and both GitHub Actions workflows.
 - Wrote `README.md` and added the MIT `LICENSE`.
 - Added PyInstaller as a dev dependency together with `pkport.spec`, giving the
@@ -36,8 +37,8 @@
 
 - Added the `p` key: toggle a `PATH` column showing each process's executable, scanned
   lazily only when the column is shown.
-- Added the `a` key: type a port number and kill it, for ports that were not listening at
-  scan time.
+- Added the `a` key: type a port number instead of scrolling to its row. The typed port is
+  resolved against the current scan, so it must be listening.
 - Fixed the p-toggle refresh to map rows **by port** rather than by position, so a
   vanishing port cannot push the wrong data into a row.
 - Cleared another round of Codacy / CodeRabbit / Qodo findings.

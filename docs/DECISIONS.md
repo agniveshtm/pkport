@@ -100,10 +100,10 @@
   a third for the TUI; compute widths dynamically per call.
 - **Why:** the header had already started drifting — the TUI had none, `list_plain()` had
   two different f-strings, and the `p` toggle changed the row layout without touching
-  either. A single spec makes an added column a one-line change and makes header/row
-  misalignment structurally impossible. Fixed widths over dynamic ones to keep the
-  output predictable and the `p` toggle cheap; long names push their own row out of
-  alignment, which matches the behaviour the tool already had.
+  either. A single spec makes adding a column an entry in `COLUMNS` plus a matching value
+  in `_cells()`, and makes header/row misalignment structurally impossible. Fixed widths
+  over dynamic ones to keep the output predictable and the `p` toggle cheap; long names
+  push their own row out of alignment, which matches the behaviour the tool already had.
 
 ## 2026-11-28 — `CPU` is sampled on every scan, accepting the cost
 

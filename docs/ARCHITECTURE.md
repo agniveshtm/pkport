@@ -63,10 +63,14 @@ flowchart TD
     pick --> guard{"is_system_process(row)?"}
     resolve --> guard
     guard -->|yes| refuse["system_warning() and refuse"]
-    guard -->|no| confirm{"confirm_kill() unless -y or non-TTY"}
-    confirm -->|declined| cancelled["print_cancelled()"]
-    confirm -->|accepted| kill["kill_row(row)"]
-    kill --> revalidate["is_protected_process() per PID, defeats PID recycling"]
+    guard -->|no| yesflag{"-y passed? (CLI only)"}
+    yesflag -->|yes| kill["kill_row(row)"]
+    yesflag -->|no| hasterm{"TTY?"}
+    hasterm -->|no| needterm["warn: confirmation needs a terminal, use -y"]
+    hasterm -->|yes| confirm{"confirm_kill()?"}
+    confirm -->|declined| cancelled["print_cancelled() (CLI) or loop back (TUI)"]
+    confirm -->|accepted| kill
+    kill --> revalidate["is_protected_process() per PID, catches a recycled system PID"]
     revalidate --> terminate["terminate() then wait_procs(timeout=2)"]
     terminate --> msg["message: killed / refused / permission denied / already gone"]
     msg --> loop["TUI only: clear, reprint banner, rescan, loop"]
@@ -75,8 +79,10 @@ flowchart TD
 
 ### The kill loop over time
 
-The picker is a loop, not a straight line: a refused or cancelled kill returns to the list,
-which is why the screen is cleared and rescanned after every outcome.
+The picker is a loop, not a straight line: a refused kill — a system-level row, or a
+declined confirmation — returns to the list and rescans, which is why the screen is cleared
+after every outcome. Cancelling with `Ctrl+C` is the exception: `confirm_kill()` returns
+`None`, so `print_cancelled()` runs and the TUI exits instead of looping.
 
 ```mermaid
 sequenceDiagram
@@ -126,9 +132,11 @@ IPv4/IPv6 dual binds, forked workers). Rendering joins them with `, `.
 
 `COLUMNS` is a tuple of `(header, width, align)`; `PATH_COLUMN` is appended when paths
 are shown. `format_header()` and `format_row()` both render through `_format_cells()`
-against that same spec, so the header cannot drift from the data, and adding a column is
-a one-line change. A width of `0` means "as wide as the content" (used for `PATH`, which
-is always last).
+against that same spec, so the header cannot drift from the data. Adding a column takes
+two edits — an entry in `COLUMNS` and a matching value in `_cells()` — and because
+`_format_cells()` zips the cells against the spec, a mismatch truncates the extra column
+silently instead of raising. A width of `0` means "as wide as the content" (used for
+`PATH`, which is always last).
 
 Current order: `PORT`, `PID`, `PROCESS`, `USER`, `CPU` (+ `PATH` behind `p`). `CPU` is
 right-aligned so percentages line up; the rest are left-aligned.
@@ -167,8 +175,10 @@ Two independent layers, because the scan and the kill are separated in time:
 1. **At render time** — `is_system_process(row)` marks the row with ` ⚠` and blocks entry
    into the kill path.
 2. **At kill time** — `is_protected_process(proc)` re-reads the *live* process and
-   re-checks identity before `terminate()`, defeating PID recycling. It **fails closed**:
-   if the live name cannot be read, the process is treated as protected.
+   re-checks identity before `terminate()`, so a PID recycled **by a system process**
+   cannot be killed. It **fails closed**: if the live name cannot be read, the process is
+   treated as protected. Note the limit — the check only recognises system names, so an
+   unrelated ordinary process that reuses the PID is still terminated.
 
 System identity is a name list (`SYSTEM_PROCESS_NAMES`, Windows + Unix init/supervisors)
 plus a low-PID heuristic that applies **only on Windows** (`SYSTEM_PID_THRESHOLD = 5`),

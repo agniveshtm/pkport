@@ -51,8 +51,8 @@ and `pkport.exe`.
 
 - `p` key toggles a `PATH` column showing each process's executable path, scanned lazily
   only when the column is shown.
-- `a` key to type a port number and kill it, covering ports that were not listening when
-  the list was scanned.
+- `a` key to type a port number instead of scrolling to its row; the port is resolved
+  against the current scan, so it must be listening.
 
 ### Changed
 

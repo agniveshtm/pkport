@@ -56,8 +56,9 @@ It ships as a Python package (`uv` / `pipx` / `pip`) and as a standalone Windows
    process name, owner, CPU.
 3. **Free a port from a script.** A setup script needs port 8080 clear; it calls
    `pkport -k 8080 -y` and continues if nothing was listening.
-4. **Kill a port that is not in the list.** The picker only shows listeners found at scan
-   time; press `a` and type the port number to kill it anyway.
+4. **Kill a port without scrolling to it.** The list can be long; press `a` and type the
+   port number instead of navigating to its row. The typed port is resolved against the
+   current scan, so it has to be listening — otherwise it is reported as not listening.
 5. **See where a process lives.** Press `p` to add the executable path column — useful
    for telling two same-named processes apart.
 6. **Don't let me break my machine.** A system service holds a port; `pkport` labels the
