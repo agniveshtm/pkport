@@ -1,0 +1,206 @@
+# Architecture — pkport
+
+## Shape
+
+A single-file core plus a styling module. There is no service, no storage, no async
+runtime: every run scans, renders, optionally kills, and exits.
+
+```
+src/pkport/
+├── __init__.py      # package docstring only
+├── main.py          # everything: CLI, scan, model, rendering, kill logic, TUI flow
+└── ui.py            # ASCII banner, TUI hint text, questionary style, banner printing
+```
+
+| File | Responsibility |
+|---|---|
+| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
+| `src/pkport/ui.py` | `LOGO` banner, `HINT` key help, `STYLE` questionary theme, `print_banner()`, `print_cancelled()` |
+| `tests/test_main.py` | Unit + CLI + headless-TUI tests; `psutil` is always mocked |
+| `pkport.spec` | PyInstaller one-file build (`upx=False`) |
+| `.github/workflows/` | `test.yml` (3-OS pytest matrix), `release.yml` (tag → wheel + `.exe`) |
+
+## Entry points
+
+`main()` is the only Click command; the three user-facing modes branch inside it. Because
+`--list` is an eager option it is acted on during parsing, so it wins if `-l` and `-k` are
+both passed.
+
+```mermaid
+flowchart TD
+    start([pkport]) --> islist{"-l / --list ?"}
+    islist -->|yes| banner1["print_banner() + list_plain()"]
+    islist -->|no| iskill{"-k PORT ?"}
+    iskill -->|yes| killflow["kill_port_flow(port, assume_yes)"]
+    iskill -->|no| istty{"stdin and stdout are TTYs?"}
+    istty -->|yes| tui["interactive_tui(subtitle)"]
+    istty -->|no| banner2["print_banner() + list_plain()"]
+    banner1 --> donelist(["ctx.exit()"])
+```
+
+`--list` uses `is_eager=True` + `callback` with `expose_value=False`, so it runs before
+the rest of parsing and never appears in `ctx.params`. `kill` is a `click.IntRange(1,
+65535)`, and `kill is not None` (not truthiness) distinguishes "no `-k`" from a provided
+port.
+
+## Data flow
+
+One scan feeds both the picker and the table; the kill stage is reached only after a row is
+chosen and the guardrail has cleared it.
+
+```mermaid
+flowchart TD
+    conns["psutil.net_connections(kind='tcp')"] --> listen["filter status == CONN_LISTEN"]
+    listen --> group["group by laddr.port into PortRow"]
+    group --> procs["one psutil.Process per PID, cached in procs"]
+    procs --> cpu["CPU pass: prime every PID, sleep(CPU_SAMPLE_INTERVAL), sample again"]
+    cpu --> agg["row.cpu = sum of readable samples, else None"]
+    agg --> render["COLUMNS spec then format_header() / format_row()"]
+    render --> tuichoice["TUI choice titles"]
+    render --> plaintable["plain table for -l"]
+    tuichoice --> pick["row picked from the list"]
+    plaintable --> resolve["resolve_port(rows, port)"]
+    pick --> guard{"is_system_process(row)?"}
+    resolve --> guard
+    guard -->|yes| refuse["system_warning() and refuse"]
+    guard -->|no| yesflag{"-y passed? (CLI only)"}
+    yesflag -->|yes| kill["kill_row(row)"]
+    yesflag -->|no| hasterm{"TTY?"}
+    hasterm -->|no| needterm["warn: confirmation needs a terminal, use -y"]
+    hasterm -->|yes| confirm{"confirm_kill()?"}
+    confirm -->|declined| cancelled["print_cancelled() (CLI) or loop back (TUI)"]
+    confirm -->|accepted| kill
+    kill --> revalidate["is_protected_process() per PID, catches a recycled system PID"]
+    revalidate --> terminate["terminate() then wait_procs(timeout=2)"]
+    terminate --> msg["message: killed / refused / permission denied / already gone"]
+    msg --> loop["TUI only: clear, reprint banner, rescan, loop"]
+    refuse --> loop
+```
+
+### The kill loop over time
+
+The picker is a loop, not a straight line: a refused kill — a system-level row, or a
+declined confirmation — returns to the list and rescans, which is why the screen is cleared
+after every outcome. Cancelling with `Ctrl+C` is the exception: `confirm_kill()` returns
+`None`, so `print_cancelled()` runs and the TUI exits instead of looping.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant T as interactive_tui
+    participant S as select_row (questionary)
+    participant P as psutil
+
+    U->>T: pkport
+    T->>P: net_connections + name/exe/username/cpu_percent
+    P-->>T: PortRow list
+    T->>S: choices = header + rows + hint
+    U->>S: Enter on a row
+    S-->>T: PortRow
+    T->>T: is_system_process(row)?
+    alt system-level process
+        T-->>U: warning and refusal
+        Note over T,S: back to the list, nothing killed
+    else ordinary process
+        T->>U: confirm_kill()?
+        U-->>T: yes
+        T->>P: is_protected_process(pid) then terminate()
+        P-->>T: gone / still alive / access denied
+        T-->>U: result message
+    end
+    T->>T: clear screen, reprint banner, rescan
+```
+
+## PortRow
+
+```python
+@dataclass
+class PortRow:
+    port: int
+    pids: set[int]
+    names: set[str]
+    paths: set[str]        # only populated when the PATH column is requested
+    users: set[str]
+    cpu: float | None      # summed across pids; None when no sample was readable
+```
+
+Sets, not scalars, because one port can be listened on by several PIDs (SO_REUSEPORT,
+IPv4/IPv6 dual binds, forked workers). Rendering joins them with `, `.
+
+## Rendering: one column spec
+
+`COLUMNS` is a tuple of `(header, width, align)`; `PATH_COLUMN` is appended when paths
+are shown. `format_header()` and `format_row()` both render through `_format_cells()`
+against that same spec, so the header cannot drift from the data. Adding a column takes
+two edits — an entry in `COLUMNS` and a matching value in `_cells()` — and because
+`_format_cells()` zips the cells against the spec, a mismatch truncates the extra column
+silently instead of raising. A width of `0` means "as wide as the content" (used for
+`PATH`, which is always last).
+
+Current order: `PORT`, `PID`, `PROCESS`, `USER`, `CPU` (+ `PATH` behind `p`). `CPU` is
+right-aligned so percentages line up; the rest are left-aligned.
+
+## The interactive picker
+
+`select_row()` builds a `questionary.select` from the rows, with:
+
+- a **leading `questionary.Separator`** carrying the header. Questionary skips
+  `disabled`/separator choices when placing the pointer, so `Enter` still opens on the
+  first real row.
+- one `Choice` per row; rows without a resolvable PID are `disabled="cannot resolve
+  pid"` and unselectable.
+- a **trailing `Separator(HINT)`** with the key help.
+- custom `KeyBindings` layered on the app: `q` quits, `a` returns the
+  `CUSTOM_PORT_REQUEST` sentinel, `p` toggles the path column (rescans with
+  `collect_paths=True` and rewrites the header plus every row title, then
+  `app.invalidate()`), and `ControlM` picks the pointed-at row without marking the
+  question answered.
+
+`p` rebuilds titles by mapping refreshed rows **by port**, not by position, so a
+disappearing port cannot shift the wrong data into a row.
+
+## Terminal hygiene
+
+Multi-stage flows clear the screen and reprint the banner between stages (`click.clear()`
+→ `print_banner()`), so a confirm prompt or a kill message never lingers above the next
+listing. Pressing `q`, or declining a confirmation, routes through `print_cancelled()` —
+the banner in yellow with "Closed by user". `Ctrl+C` and `Esc` in the custom-port prompt
+raise `KeyboardInterrupt` instead, which Click turns into a plain exit.
+
+## Safety model
+
+Two independent layers, because the scan and the kill are separated in time:
+
+1. **At render time** — `is_system_process(row)` marks the row with ` ⚠` and blocks entry
+   into the kill path.
+2. **At kill time** — `is_protected_process(proc)` re-reads the *live* process and
+   re-checks identity before `terminate()`, so a PID recycled **by a system process**
+   cannot be killed. It **fails closed**: if the live name cannot be read, the process is
+   treated as protected. Note the limit — the check only recognises system names, so an
+   unrelated ordinary process that reuses the PID is still terminated.
+
+System identity is a name list (`SYSTEM_PROCESS_NAMES`, Windows + Unix init/supervisors)
+plus a low-PID heuristic that applies **only on Windows** (`SYSTEM_PID_THRESHOLD = 5`),
+because on Unix even PID 1 can be an ordinary process in a container.
+
+## Cross-platform notes
+
+- `psutil.net_connections`, `Process.name/exe/username/cpu_percent` are the only
+  OS-touching calls; everything above them is platform-neutral.
+- `AccessDenied` is routine, not exceptional — system processes deny `username()` and
+  `exe()`, and refuse `terminate()`. Every read goes through `_safe_attr()`, which
+  returns `None` so the caller can fall back to `?`.
+- CPU sampling cost is OS- and machine-dependent: `cpu_times()` is microseconds on a bare
+  Linux box and can be ~10ms per process on a Windows machine with EDR hooking
+  `OpenProcess`.
+
+## Testing
+
+`pytest`, one module, no OS-specific fixtures. `psutil.net_connections` and
+`psutil.Process` are monkeypatched, so the suite exercises the real code paths against
+`_FakeProcess` (which can be made to raise `AccessDenied` / `NoSuchProcess` per
+attribute). The TUI is tested for real but headlessly: `create_pipe_input()` +
+`DummyOutput()` feed actual keystrokes, so header placement, pointer start position, and
+the `p` toggle are asserted on the choice objects the app builds. An autouse fixture pins
+`CPU_SAMPLE_INTERVAL` to `0` so tests never sleep.

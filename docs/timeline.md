@@ -1,0 +1,75 @@
+# Timeline — pkport
+
+> Append-only, newest at the bottom. One `## YYYY-MM-DD` heading per work session.
+>
+> The entries before 2026-11-28 were reconstructed from the commit history when this
+> folder was bootstrapped; they record what landed, not a live session log.
+
+## 2026-08-01
+
+- Initialized the project: package skeleton, `pyproject.toml`, `.gitignore`.
+
+## 2026-08-02
+
+- Added the `PKPORT` ASCII banner and the `questionary` style theme.
+- Wired the dependencies and the `main` entry point.
+- Split styling out of `style.py` into `ui.py` with the banner/print helpers.
+
+## 2026-08-03
+
+- Implemented the core: TCP listening-port discovery, port→PID→process resolution, and
+  killing from an interactive picker. Merged as PR #1.
+- Fixed the Click option binding — `expose_value=False` keeps the option out of
+  `ctx.params` so `main()` needs no parameter for it; the callback itself runs because
+  the option is `is_eager=True`.
+- Added the `pytest` suite, `Makefile`, and both GitHub Actions workflows.
+- Wrote `README.md` and added the MIT `LICENSE`.
+- Added PyInstaller as a dev dependency together with `pkport.spec`, giving the
+  standalone Windows `.exe`; also corrected the install instructions and `release.yml`
+  (PR #3).
+- Fixed the `--list` flag so it actually fires during parsing (PR #4).
+- Added `permissions: contents: read` to both workflows, closing code-scanning alert #1
+  (PR #5).
+- Cleared several rounds of Codacy, CodeRabbit, and Qodo findings along the way.
+- Tagged **v0.1.0** (immediately after PR #4, before the PR #5 permissions fix).
+
+## 2026-08-04
+
+- Added the `p` key: toggle a `PATH` column showing each process's executable, scanned
+  lazily only when the column is shown.
+- Added the `a` key: type a port number instead of scrolling to its row. The typed port is
+  resolved against the current scan, so it must be listening.
+- Fixed the p-toggle refresh to map rows **by port** rather than by position, so a
+  vanishing port cannot push the wrong data into a row.
+- Cleared another round of Codacy / CodeRabbit / Qodo findings.
+- Bumped to **v0.2.0**; merged as PR #7.
+
+## 2026-08-06
+
+- Cleaned up the wording of several `click.echo` messages.
+
+## 2026-08-07
+
+- Added the system-process guardrail: system/kernel processes are marked ` ⚠`, refused in
+  both the TUI and the CLI, and revalidated at kill time so a recycled PID cannot be
+  terminated (fails closed when identity is unreadable). Issues #8–#11, PR #12.
+- Removed `Qodo.md`.
+- Bumped to **v0.3.0**; merged as PR #13.
+
+## 2026-11-01
+
+- Dependabot bumped setuptools 83.0.0 → 84.1.0 (PR #14).
+
+## 2026-11-28
+
+- Filed issue #15 for the port-table interface: a header row, a `USER` column, and a
+  `CPU` column.
+- Implemented it: a single `COLUMNS` spec now drives both the header and every row, so
+  the TUI (header rendered as a leading separator, skipped by the pointer) and the `-l`
+  table cannot drift. Added `USER` from `username()` and `CPU` from the primary
+  `cpu_percent()`, primed and re-read after 0.1s; blocked reads fall back to `?` via a
+  shared `_safe_attr()` helper. Test count 10 → 40, including headless TUI tests that
+  drive real keystrokes. Merged as PR #16.
+- Reordered the columns to `PORT PID PROCESS USER CPU` so the owner follows the process.
+- Bootstrapped this `docs/` folder (PRD, architecture, decisions, changelog) after the
+  fact — the project had run for three months without one.

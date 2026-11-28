@@ -32,6 +32,12 @@ pkport/
 │   └── workflows/
 │       ├── test.yml              # CI: pytest matrix (ubuntu/windows/macos)
 │       └── release.yml           # CD: sdist/wheel + Windows .exe on v* tags
+├── docs/
+│   ├── PRD.md                    # What is being built, for whom, and what is out of scope
+│   ├── ARCHITECTURE.md           # Modules, data flow, key design choices
+│   ├── DECISIONS.md              # Lightweight ADR log
+│   ├── timeline.md               # Chronological progress log
+│   └── CHANGELOG.md              # Release notes, Keep a Changelog format
 ├── src/
 │   └── pkport/
 │       ├── __init__.py
