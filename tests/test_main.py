@@ -2,20 +2,35 @@ import sys
 from types import SimpleNamespace
 
 import psutil
+import pytest
+import click
+import questionary
 from click.testing import CliRunner
+from prompt_toolkit.application import create_app_session
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
 
 from pkport.main import (
     PortRow,
     collect_listening_ports,
+    format_header,
     format_row,
     is_system_process,
     kill_row,
     list_plain,
     main,
     resolve_port,
+    select_row,
     validate_port,
     STYLE,
 )
+from pkport.ui import HINT
+
+
+@pytest.fixture(autouse=True)
+def _no_cpu_wait(monkeypatch):
+    """The CPU column needs a real interval; tests don't have to pay it."""
+    monkeypatch.setattr("pkport.main.CPU_SAMPLE_INTERVAL", 0)
 
 
 def _conn(port, pid, status=None):
@@ -27,11 +42,13 @@ def _conn(port, pid, status=None):
 
 
 class _FakeProcess:
-    def __init__(self, pid, name=None, exe=None, terminate_raises=None):
+    def __init__(self, pid, name=None, exe=None, terminate_raises=None, user=None, cpu=0.0):
         self.pid = pid
         self._name = name
         self._exe = exe
         self._terminate_raises = terminate_raises
+        self._user = user
+        self._cpu = cpu
 
     def name(self):
         if self._name is None:
@@ -46,6 +63,18 @@ class _FakeProcess:
         if isinstance(self._exe, Exception):
             raise self._exe
         return self._exe
+
+    def username(self):
+        if self._user is None:
+            return f"user-{self.pid}"
+        if isinstance(self._user, Exception):
+            raise self._user
+        return self._user
+
+    def cpu_percent(self):
+        if isinstance(self._cpu, Exception):
+            raise self._cpu
+        return self._cpu
 
     def terminate(self):
         if self._terminate_raises is not None:
@@ -82,8 +111,11 @@ def test_collect_listening_ports_normal(monkeypatch):
     _check([r.port for r in rows] == [3000, 8080], "expected sorted ports [3000, 8080]")
     _check(rows[0].pids == {456}, "expected row[0] pids {456}")
     _check(rows[0].names == {"proc-456"}, "expected row[0] names {'proc-456'}")
+    _check(rows[0].users == {"user-456"}, "expected row[0] users {'user-456'}")
+    _check(rows[0].cpu == 0.0, f"expected a zero CPU sample, got: {rows[0].cpu!r}")
     _check(rows[1].pids == {123}, "expected row[1] pids {123}")
     _check(rows[1].names == {"proc-123"}, "expected row[1] names {'proc-123'}")
+    _check(rows[1].users == {"user-123"}, "expected row[1] users {'user-123'}")
 
 
 def test_collect_listening_ports_skips_none_pid(monkeypatch):
@@ -97,6 +129,61 @@ def test_collect_listening_ports_skips_none_pid(monkeypatch):
     _check(rows[0].port == 8080, "expected port 8080")
     _check(rows[0].pids == set(), "expected empty pids")
     _check(rows[0].names == set(), "expected empty names")
+    _check(rows[0].users == set(), "expected empty users")
+    _check(rows[0].cpu is None, f"expected unknown CPU, got: {rows[0].cpu!r}")
+
+
+def test_collect_listening_ports_collects_cpu(monkeypatch):
+    conns = [_conn(8080, 123)]
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": conns)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _FakeProcess(pid, cpu=7.5)
+    )
+
+    rows = collect_listening_ports()
+
+    _check(rows[0].cpu == 7.5, f"expected CPU 7.5, got: {rows[0].cpu!r}")
+
+
+def test_collect_listening_ports_sums_cpu_across_pids(monkeypatch):
+    conns = [_conn(8080, 123), _conn(8080, 456)]
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": conns)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _FakeProcess(pid, cpu=2.5 if pid == 123 else 3.0)
+    )
+
+    rows = collect_listening_ports()
+
+    _check(rows[0].pids == {123, 456}, "expected both pids on one row")
+    _check(rows[0].cpu == 5.5, f"expected summed CPU 5.5, got: {rows[0].cpu!r}")
+
+
+def test_collect_listening_ports_handles_cpu_access_denied(monkeypatch):
+    conns = [_conn(8080, 123)]
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": conns)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process",
+        lambda pid: _FakeProcess(pid, cpu=psutil.AccessDenied(pid=pid)),
+    )
+
+    rows = collect_listening_ports()
+
+    _check(rows[0].cpu is None, f"expected unknown CPU, got: {rows[0].cpu!r}")
+    _check(rows[0].names == {"proc-123"}, "expected the name to survive a blocked CPU read")
+
+
+def test_collect_listening_ports_handles_username_access_denied(monkeypatch):
+    conns = [_conn(8080, 123)]
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": conns)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process",
+        lambda pid: _FakeProcess(pid, user=psutil.AccessDenied(pid=pid)),
+    )
+
+    rows = collect_listening_ports()
+
+    _check(rows[0].users == set(), "expected empty users")
+    _check(rows[0].names == {"proc-123"}, "expected the name to survive a blocked user read")
 
 
 def test_collect_listening_ports_handles_access_denied(monkeypatch):
@@ -184,7 +271,55 @@ def test_format_row_shows_paths_when_enabled():
 
     _check("C:\\Code.exe" in label, f"expected path in label, got: {label!r}")
     head, _, _ = label.partition("C:\\Code.exe")
-    _check(head.endswith("  "), f"expected a gap before the path, got: {label!r}")
+    _check(head.endswith(" "), f"expected a gap before the path, got: {label!r}")
+
+
+def test_format_header_lists_every_column():
+    header = format_header()
+
+    for label in ("PORT", "PID", "PROCESS", "USER", "CPU"):
+        _check(label in header, f"expected {label} in header, got: {header!r}")
+    _check("PATH" not in header, f"path should be hidden, got: {header!r}")
+    order = [header.index(label) for label in ("PORT", "PID", "PROCESS", "USER", "CPU")]
+    _check(order == sorted(order), f"expected PORT PID PROCESS USER CPU order, got: {header!r}")
+
+
+def test_format_header_grows_with_path_column():
+    header = format_header(show_paths=True)
+
+    _check(header.endswith("PATH"), f"expected PATH as the last column, got: {header!r}")
+
+
+def test_format_header_aligns_with_rows():
+    row = PortRow(port=8828, pids={29272}, names={"Code.exe"}, users={"agniv"}, cpu=1.0)
+
+    header = format_header()
+    line = format_row(row)
+
+    _check(len(header) == len(line), f"expected equal widths, got header={header!r} row={line!r}")
+    _check(
+        header.index("USER") == line.index("agniv"),
+        f"expected USER header above the value, got header={header!r} row={line!r}",
+    )
+    _check(header.endswith("CPU"), f"expected CPU as the last column, got: {header!r}")
+    _check(line.endswith("1.0%"), f"expected the CPU value last, got: {line!r}")
+
+
+def test_format_row_unknown_user_and_cpu():
+    row = PortRow(port=8828, pids={29272}, names={"Code.exe"})
+
+    line = format_row(row)
+
+    _check(line.count("?") == 2, f"expected '?' for both user and CPU, got: {line!r}")
+
+
+def test_format_row_renders_zero_cpu_as_zero():
+    row = PortRow(port=8828, pids={29272}, names={"Code.exe"}, users={"agniv"}, cpu=0.0)
+
+    line = format_row(row)
+
+    _check("0.0%" in line, f"expected an explicit 0.0%, got: {line!r}")
+    _check("?" not in line, f"0.0 CPU is known, not unknown, got: {line!r}")
 
 
 def test_is_system_process_low_pid_is_system_on_windows(monkeypatch):
@@ -268,6 +403,89 @@ def test_list_plain_with_paths(monkeypatch):
     _check(
         any(r"C:\node.exe" in m for m in lines) and any(r"C:\python.exe" in m for m in lines),
         f"expected paths in output, got: {lines!r}",
+    )
+
+
+def test_list_plain_prints_header_before_rows(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=1.5),
+    ]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    lines = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+
+    list_plain()
+
+    _check(len(lines) == 2, f"expected a header and one row, got: {lines!r}")
+    header = lines[0]
+    for label in ("PORT", "PID", "USER", "PROCESS", "CPU"):
+        _check(label in header, f"expected {label} in the header, got: {header!r}")
+    _check("1.5%" in lines[1], f"expected the CPU value in the row, got: {lines[1]!r}")
+
+
+def test_list_plain_header_matches_row_width(monkeypatch):
+    rows = [PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=99.9)]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    lines = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+
+    list_plain()
+
+    header, row = click.unstyle(lines[0]), lines[1]
+    _check(len(header) == len(row), f"header and row widths differ: {header!r} vs {row!r}")
+
+
+def _drive_select_row(monkeypatch, keys, rows):
+    """Run the picker headlessly, feeding `keys`; return (result, built choices)."""
+    captured = {}
+    real_select = questionary.select
+
+    def spy(message, choices, **kwargs):
+        captured["choices"] = choices
+        return real_select(message, choices=choices, **kwargs)
+
+    monkeypatch.setattr("pkport.main.questionary.select", spy)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        pipe.send_text(keys)
+        result = select_row(rows, refresh_rows=lambda: rows)
+    return result, captured["choices"]
+
+
+def test_select_row_header_is_first_and_skipped_by_the_pointer(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=1.5),
+        PortRow(port=8080, pids={123}, names={"python"}, users={"root"}, cpu=0.0),
+    ]
+
+    result, choices = _drive_select_row(monkeypatch, "\r", rows)
+
+    _check(isinstance(choices[0], questionary.Separator), "expected the header to be first")
+    header = choices[0].title
+    for label in ("PORT", "PID", "USER", "PROCESS", "CPU"):
+        _check(label in header, f"expected {label} in the TUI header, got: {header!r}")
+    _check(choices[-1].title == HINT, f"expected the hint last, got: {choices[-1].title!r}")
+    _check(result is rows[0], f"Enter on open should pick the first row, got: {result!r}")
+
+
+def test_select_row_path_toggle_updates_header_and_rows(monkeypatch):
+    rows = [
+        PortRow(
+            port=3000,
+            pids={456},
+            names={"node"},
+            users={"agniv"},
+            cpu=1.5,
+            paths={r"C:\node.exe"},
+        )
+    ]
+
+    _, choices = _drive_select_row(monkeypatch, "pq", rows)
+
+    header = choices[0].title
+    _check(header.endswith("PATH"), f"expected PATH in the header after 'p', got: {header!r}")
+    _check(
+        r"C:\node.exe" in choices[1].title,
+        f"expected the path in the row after 'p', got: {choices[1].title!r}",
     )
 
 
