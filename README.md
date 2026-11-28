@@ -202,6 +202,38 @@ uv sync
 uv run pkport
 ```
 
+## Updating
+
+pkport is installed as a [uv tool](https://docs.astral.sh/uv/concepts/tools/): uv puts it in its own isolated environment and puts the `pkport` command on your PATH, so it doesn't clash with your other Python packages.
+
+Check your installed version:
+
+```bash
+uv tool list
+```
+
+Update to the latest version:
+
+```bash
+uv tool install --force git+https://github.com/agniveshtm/pkport.git
+```
+
+Or pin a specific release:
+
+```bash
+uv tool install --force git+https://github.com/agniveshtm/pkport.git@v0.4.0
+```
+
+Other install methods:
+
+| Installed via | Update with |
+| ------------- | ----------- |
+| pipx | `pipx upgrade pkport` |
+| pip | `pip install --upgrade git+https://github.com/agniveshtm/pkport.git` |
+| Executable / wheel | Download the new file from [Releases](https://github.com/agniveshtm/pkport/releases) |
+
+To uninstall: `uv tool uninstall pkport`
+
 ## Usage
 
 ```bash
