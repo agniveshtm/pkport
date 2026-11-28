@@ -15,14 +15,14 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 
 - 🔍 **Auto-discovery** — scans all TCP listening ports and resolves the owning process names.
 - 🎛️ **Interactive TUI** — pick a port from a searchable/enhanced menu, confirm, and kill it without leaving the terminal.
-- 🗂️ **Plain-text listing** — `pkport -l` prints a clean table of ports, PIDs, and process names.
+- 🗂️ **Plain-text listing** — `pkport -l` prints a clean table of ports, PIDs, process owners, and CPU usage.
 - 🎯 **Kill by port** — `pkport -k <PORT>` (CLI) or press `a` in the TUI to type a custom port and terminate it.
 - ✅ **Safe by default** — asks for confirmation before killing, with `-y` to bypass.
 - 🛡️ **Robust error handling** — gracefully handles `AccessDenied` (permission errors) and `NoSuchProcess` (already-gone processes).
 - 🚫 **Non-TTY friendly** — falls back to plain listing when stdin/stdout aren't a terminal (perfect for CI/scripts).
 - 🖥️ **Cross-platform** — Linux, macOS, and Windows.
 
-> **Permissions:** Some system processes guard their details (e.g. the executable path shown under `p`) and block termination. In those cases the affected rows show `?` for the path and killing may require elevated **admin / root privileges**, depending on your OS.
+> **Permissions:** Some system processes guard their details (e.g. the owner shown under `USER`, the executable path shown under `p`, and the `CPU` reading) and block termination. In those cases the affected rows show `?` for the blocked column and killing may require elevated **admin / root privileges**, depending on your OS.
 
 ## Architecture
 
@@ -38,7 +38,7 @@ pkport/
 │       ├── main.py               # CLI entry point, port collection, kill logic
 │       └── ui.py                 # Banner, TUI styling, shared UI helpers
 ├── tests/
-│   └── test_main.py              # 10 unit + CLI tests (psutil mocked)
+│   └── test_main.py              # 40 unit + CLI + TUI tests (psutil mocked)
 ├── .python-version               # Python 3.12
 ├── Makefile                      # make test → pytest
 ├── pyproject.toml                # Project metadata + uv_build backend
@@ -120,11 +120,11 @@ Run the test suite with `make test` (or `uv run pytest tests/`):
 platform win32 -- Python 3.12.13, pytest-9.1.1, pluggy-1.6.0
 rootdir: D:\Projects\pkport
 configfile: pyproject.toml
-collected 10 items
+collected 40 items
 
-tests\test_main.py ..........                                                                          [100%]
+tests\test_main.py ........................................                                            [100%]
 
-============================================ 10 passed in 1.03s =============================================
+============================================ 40 passed in 0.98s =============================================
 ```
 
 ## Installation
@@ -215,10 +215,12 @@ pkport -k 3000 -y
 Example `pkport -l` output:
 
 ```
-PORT   PID      PROCESS
-3000   456      node
-8080   123      python
+PORT   PID      PROCESS                  USER                     CPU
+3000   456      node                     agniv                   1.5%
+8080   123      python                   root                   12.7%
 ```
+
+The interactive picker shows the same columns as a header above the list, and `p` adds the executable `PATH` column to both the header and the rows.
 
 ## Project Links
 

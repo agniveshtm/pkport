@@ -1,7 +1,8 @@
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import cast
+from time import sleep
+from typing import TypeVar, cast
 import click
 import psutil
 import questionary
@@ -17,6 +18,25 @@ class PortRow:
     pids: set[int] = field(default_factory=set)
     names: set[str] = field(default_factory=set)
     paths: set[str] = field(default_factory=set)
+    users: set[str] = field(default_factory=set)
+    cpu: float | None = None  # summed over the row's pids; None when it can't be read
+
+
+# (header, width, alignment). A width of 0 means "as wide as the content".
+# The header and every row are rendered from this one spec so they can't drift.
+COLUMNS = (
+    ("PORT", 6, "<"),
+    ("PID", 8, "<"),
+    ("PROCESS", 24, "<"),
+    ("USER", 20, "<"),
+    ("CPU", 7, ">"),
+)
+
+PATH_COLUMN = ("PATH", 0, "<")
+
+# cpu_percent() reports 0.0 on its first call for a process, so the value needs a
+# priming call followed by this wait before the second, meaningful reading.
+CPU_SAMPLE_INTERVAL = 0.1
 
 
 class CustomPortRequest:
@@ -73,8 +93,34 @@ def prompt_custom_port() -> int | None:
     return int(value) if value is not None else None
 
 
+_T = TypeVar("_T")
+
+
+def _safe_attr(read: Callable[[], _T]) -> _T | None:
+    """Read a process attribute that may be blocked by the OS."""
+    try:
+        return read()
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return None
+
+
+def _prime_and_sample_cpu(procs: dict[int, psutil.Process]) -> dict[int, float]:
+    """Prime every process, wait, then read the second (meaningful) CPU sample."""
+    primed = {pid: proc for pid, proc in procs.items() if _safe_attr(proc.cpu_percent) is not None}
+    if not primed:
+        return {}
+    sleep(CPU_SAMPLE_INTERVAL)
+    samples: dict[int, float] = {}
+    for pid, proc in primed.items():
+        value = _safe_attr(proc.cpu_percent)
+        if value is not None:
+            samples[pid] = value
+    return samples
+
+
 def collect_listening_ports(collect_paths: bool = False) -> list[PortRow]:
     rows: dict[int, PortRow] = {}
+    procs: dict[int, psutil.Process] = {}
     for conn in psutil.net_connections(kind="tcp"):
         if conn.status != psutil.CONN_LISTEN:
             continue
@@ -82,15 +128,31 @@ def collect_listening_ports(collect_paths: bool = False) -> list[PortRow]:
         if port is None:
             continue
         row = rows.setdefault(port, PortRow(port=port))
-        if conn.pid is not None:
-            row.pids.add(conn.pid)
+        if conn.pid is None:
+            continue
+        row.pids.add(conn.pid)
+        proc = procs.get(conn.pid)
+        if proc is None:
             try:
                 proc = psutil.Process(conn.pid)
-                row.names.add(proc.name())
-                if collect_paths:
-                    row.paths.add(proc.exe())
             except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
+                continue
+            procs[conn.pid] = proc
+        name = _safe_attr(proc.name)
+        if name is not None:
+            row.names.add(name)
+        if collect_paths:
+            path = _safe_attr(proc.exe)
+            if path is not None:
+                row.paths.add(path)
+        user = _safe_attr(proc.username)
+        if user is not None:
+            row.users.add(user)
+
+    samples = _prime_and_sample_cpu(procs)
+    for row in rows.values():
+        known = [samples[pid] for pid in row.pids if pid in samples]
+        row.cpu = sum(known) if known else None
     return [rows[port] for port in sorted(rows)]
 
 
@@ -160,15 +222,38 @@ def system_warning(row: PortRow) -> str:
     )
 
 
-def format_row(row: PortRow, show_paths: bool = False) -> str:
+def _columns(show_paths: bool) -> tuple[tuple[str, int, str], ...]:
+    return COLUMNS + (PATH_COLUMN,) if show_paths else COLUMNS
+
+
+def _format_cells(cells: list[str], show_paths: bool) -> str:
+    padded = []
+    for cell, (_, width, align) in zip(cells, _columns(show_paths)):
+        if width <= 0:
+            padded.append(cell)
+        else:
+            padded.append(cell.rjust(width) if align == ">" else cell.ljust(width))
+    return " ".join(padded).rstrip()
+
+
+def format_header(show_paths: bool = False) -> str:
+    return _format_cells([header for header, _, _ in _columns(show_paths)], show_paths)
+
+
+def _cells(row: PortRow, show_paths: bool) -> list[str]:
     pids = ", ".join(map(str, sorted(row.pids))) or "-"
+    users = ", ".join(sorted(row.users)) or "?"
     names = ", ".join(sorted(row.names)) or "?"
-    marker = " ⚠" if is_system_process(row) else ""
-    if not show_paths:
-        return f"{row.port:<6} {pids:<8} {names}{marker}"
-    paths = ", ".join(sorted(row.paths)) or "?"
-    name_cell = f"{names}{marker}"
-    return f"{row.port:<6} {pids:<8} {name_cell:<24} {paths}"
+    name_cell = f"{names} ⚠" if is_system_process(row) else names
+    cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
+    cells = [str(row.port), pids, name_cell, users, cpu]
+    if show_paths:
+        cells.append(", ".join(sorted(row.paths)) or "?")
+    return cells
+
+
+def format_row(row: PortRow, show_paths: bool = False) -> str:
+    return _format_cells(_cells(row, show_paths), show_paths)
 
 
 def select_row(
@@ -176,16 +261,18 @@ def select_row(
     refresh_rows: Callable[[], list[PortRow]] | None = None,
 ) -> PortRow | CustomPortRequest | None:
     state = {"show_paths": False}
+    header = questionary.Separator(format_header(state["show_paths"]))
+    hint = questionary.Separator(HINT)
 
     def build_choices() -> list:
-        choices = []
+        choices = [header]
         for row in rows:
             label = format_row(row, state["show_paths"])
             if row.pids:
                 choices.append(questionary.Choice(title=label, value=row))
             else:
                 choices.append(questionary.Choice(title=label, disabled="cannot resolve pid"))
-        choices.append(questionary.Separator(HINT))
+        choices.append(hint)
         return choices
 
     question = questionary.select(
@@ -222,13 +309,14 @@ def select_row(
         ic = inquirer_control(event)
         if ic is None:
             return
+        header.title = format_header(state["show_paths"])
         # scan with paths only when the column is about to be shown
         current = refresh_rows() if state["show_paths"] and refresh_rows is not None else rows
         # map refreshed rows by port for stable lookup
         refreshed_by_port = {r.port: r for r in current}
         for choice in ic.choices:
             if not isinstance(choice, questionary.Choice):
-                continue  # skip separator
+                continue  # skip separators
             old_row = choice.value
             if not isinstance(old_row, PortRow):
                 continue
@@ -333,11 +421,7 @@ def list_plain(show_paths: bool = False) -> None:
     if not rows:
         click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
         return
-    if show_paths:
-        click.echo(f"{'PORT':<6} {'PID':<8} {'PROCESS':<24} {'PATH'}")
-    else:
-        name_width = max(len(", ".join(sorted(r.names)) or "?") for r in rows)
-        click.echo(f"{'PORT':<6} {'PID':<8} {'PROCESS':<{name_width}}")
+    click.echo(click.style(format_header(show_paths), fg="bright_black"))
     for row in rows:
         click.echo(format_row(row, show_paths))
 
