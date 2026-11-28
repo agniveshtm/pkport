@@ -215,6 +215,12 @@ uv tool list
 Update to the latest version:
 
 ```bash
+uv tool upgrade pkport
+```
+
+`uv tool upgrade` keeps the version constraint you installed with, so if you pinned a tag (or it reports nothing to do) reinstall from the git URL instead:
+
+```bash
 uv tool install --force git+https://github.com/agniveshtm/pkport.git
 ```
 
