@@ -1,0 +1,129 @@
+# Decisions — pkport
+
+> Newest at the bottom. Append-only; superseded decisions are replaced by a new entry
+> that links back, never by editing history.
+>
+> Entries dated before 2026-11-28 were reconstructed from the commit history and the
+> shipped code when docs were bootstrapped. The decision and its observable rationale are
+> accurate; options weighed in conversation at the time may not all be captured.
+
+---
+
+## 2026-08-01 — Python 3.12 with Click for the CLI surface
+
+- **Decision:** Python 3.12, single `main` Click command with `--list` / `--kill` /
+  `--yes` options.
+- **Alternatives:** a shell script per OS; Go/Rust single binary; `argparse`.
+- **Why:** `psutil` and `questionary` only exist in Python, so the language was fixed by
+  the problem rather than chosen freely. Click over `argparse` for the eager-callback
+  option (`--list` needs to run and exit during parsing), `IntRange` validation, and
+  `click.style`/`click.clear` for terminal output without a second dependency.
+
+## 2026-08-02 — questionary + prompt_toolkit for the interactive picker
+
+- **Decision:** `questionary.select` with custom `prompt_toolkit` `KeyBindings` layered
+  on top, and a shared `questionary.Style` in `ui.py`.
+- **Alternatives:** hand-rolled numbered `input()` prompt; `curses`/`textual` full-screen
+  TUI; `inquirer`.
+- **Why:** arrow-key selection, inline re-rendering, and `confirm`/`text` prompts come for
+  free, and prompt_toolkit's binding layer allows the single-key commands (`q`, `a`, `p`)
+  that make the tool feel like a picker rather than a wizard. A full-screen framework
+  would be far more code for one list and one confirm dialog.
+
+## 2026-08-03 — psutil for port and process discovery
+
+- **Decision:** `psutil.net_connections(kind="tcp")` filtered to `CONN_LISTEN`, plus
+  `psutil.Process` for name/path/owner/CPU.
+- **Alternatives:** parse `netstat -ano` (Windows) / `lsof -i` (Unix) output; native
+  `ctypes` calls per OS.
+- **Why:** one cross-platform API instead of three parsers whose output format differs
+  per OS version and locale. It also returns richer process attributes than `netstat`,
+  which only gives a PID.
+
+## 2026-08-03 — Plain listing fallback when there is no TTY
+
+- **Decision:** `run()` checks `sys.stdin.isatty() and sys.stdout.isatty()`; if either is
+  false it prints the table and exits instead of drawing the picker.
+- **Alternatives:** fail with an error; require an explicit `--no-tui` flag.
+- **Why:** interactive widgets write ANSI escapes and read raw keystrokes, which corrupts
+  piped output and hangs in CI. Falling back to the readable table makes the bare
+  `pkport` command safe in a script, and `-l` already existed as the explicit form.
+
+## 2026-08-03 — PyInstaller one-file exe with UPX disabled
+
+- **Decision:** build `pkport.exe` with PyInstaller (`console=True`), `upx=False`.
+- **Alternatives:** ship only the wheel; Nuitka; a `conda`/`shiv` archive.
+- **Why:** the exe target is Windows users who have no Python at all. UPX packing is
+  disabled deliberately — compressed binaries trigger far more antivirus heuristic false
+  positives, which is fatal for a tool whose job is to terminate processes.
+
+## 2026-08-03 — uv + uv_build, with a tag-driven release workflow
+
+- **Decision:** `uv` for dependency management and `uv_build` as the backend;
+  `.github/workflows/release.yml` triggers on `v*` tags, verifies the tag matches
+  `pyproject.toml`, then publishes a wheel, an sdist, and the Windows `.exe`.
+- **Alternatives:** Poetry/Hatchling; manual `twine upload`; publishing to PyPI.
+- **Why:** `uv sync` / `uv tool install` keeps the dev and install paths identical to
+  what the README documents. Gating the release on tag == pyproject version prevents the
+  classic "released 0.2.0 that reports itself as 0.1.0" drift, and building artifacts only
+  on tags keeps CI minutes off ordinary pushes.
+
+## 2026-08-07 — System-process identification: name list plus a Windows-only low-PID rule
+
+- **Decision:** a process is system-level if its name is in `SYSTEM_PROCESS_NAMES` **or**
+  (on Windows only) its PID is below `SYSTEM_PID_THRESHOLD = 5`.
+- **Alternatives:** name list alone; low-PID rule on every platform; a curated allowlist
+  of "killable" processes.
+- **Why:** on Windows, PIDs below 5 are kernel processes ("System" is PID 4) and this holds
+  regardless of the process name, which catches anything not in the list. On Unix the same
+  rule would be wrong — a container's PID 1 is an ordinary application — so it is gated on
+  `sys.platform == "win32"`. A killable allowlist was rejected as unusable: dev servers can
+  be any interpreter or runtime.
+
+## 2026-08-07 — Revalidate process identity at kill time, failing closed
+
+- **Decision:** `kill_row()` re-reads each live `psutil.Process` and calls
+  `is_protected_process()` immediately before `terminate()`. If the live name cannot be
+  read (`AccessDenied`/`NoSuchProcess`), treat the process as protected.
+- **Alternatives:** trust the scan-time row; refuse only when the scan-time name looked
+  system-level.
+- **Why:** the picker holds rows in memory while the user decides, so a PID can be
+  recycled by a kernel process in between — terminating it would be catastrophic. Failing
+  closed means the worst case is a refusal the user can retry, rather than an
+  unrecoverable mistake.
+
+## 2026-11-28 — One `COLUMNS` spec drives both the header and every row
+
+- **Decision:** `COLUMNS = ((header, width, align), ...)` plus `PATH_COLUMN`, with
+  `format_header()` and `format_row()` both rendered through the same padding helper.
+- **Alternatives:** keep the two hardcoded header strings that `list_plain()` had and add
+  a third for the TUI; compute widths dynamically per call.
+- **Why:** the header had already started drifting — the TUI had none, `list_plain()` had
+  two different f-strings, and the `p` toggle changed the row layout without touching
+  either. A single spec makes an added column a one-line change and makes header/row
+  misalignment structurally impossible. Fixed widths over dynamic ones to keep the
+  output predictable and the `p` toggle cheap; long names push their own row out of
+  alignment, which matches the behaviour the tool already had.
+
+## 2026-11-28 — `CPU` is sampled on every scan, accepting the cost
+
+- **Decision:** always show a CPU column. Prime `cpu_percent()` for every PID, sleep
+  `CPU_SAMPLE_INTERVAL` (0.1s), read again, and sum per row.
+- **Alternatives:** a lazy column behind a key (like `p` for paths); reuse the previous
+  sample on refresh; sample only on first scan.
+- **Why:** a column that is sometimes `0.0` because nobody pressed a key is worse than a
+  slower scan, and a stale-on-refresh column would show silent nonsense exactly when the
+  user is looking for a runaway process. The two `cpu_times()` reads dominate the real
+  cost (~10ms per process on a machine where EDR hooks `OpenProcess`), so a 34-process
+  scan costs ~0.7s against ~0.05s without the column — accepted, with the lazy toggle
+  recorded here as the fallback if it becomes annoying in practice.
+
+## 2026-11-28 — `?` is the universal "could not read" marker
+
+- **Decision:** any attribute the OS refuses to report renders as `?`, in its own column,
+  while the row itself survives. `0.0%` therefore means "measured, idle" and never
+  "unknown".
+- **Alternatives:** drop rows with unreadable data; blank the cell; use `-` or `N/A`.
+- **Why:** protected processes are exactly the ones a user needs to identify, so dropping
+  them hides the answer. A single marker keeps the convention learnable, and reserving
+  `?` for "unknown" is what lets `0.0%` carry real meaning.

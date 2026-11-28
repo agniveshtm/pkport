@@ -1,0 +1,91 @@
+# Changelog — pkport
+
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Releases are cut by pushing a
+`v*` tag, which triggers `.github/workflows/release.yml` to publish the wheel, the sdist,
+and `pkport.exe`.
+
+## [Unreleased]
+
+### Added
+
+- Header row above the port list, in both the interactive picker and `pkport -l`.
+- `PROCESS` is followed by a `USER` column showing the process owner.
+- `CPU` column showing the primary per-process CPU percentage, right-aligned, summed
+  across the PIDs sharing a port.
+- The header grows with the `PATH` column when `p` is pressed.
+
+### Changed
+
+- The header and every row now render from one column spec, so they can no longer drift
+  apart.
+- Values the OS refuses to report (`AccessDenied`, `NoSuchProcess`) render as `?` in their
+  own column instead of dropping the row.
+- A full scan is slower by roughly the CPU sampling interval plus two `cpu_times()` reads
+  per process (~0.7s for 34 processes on a Windows machine with EDR active).
+
+### Fixed
+
+- `pkport -l` no longer builds its header from separate hardcoded strings.
+
+## [0.3.0] — 2026-08-07
+
+### Added
+
+- Guardrail against killing system-level processes: system rows are marked ` ⚠` and are
+  refused in both the TUI and the CLI.
+- Kill-time revalidation of process identity, so a PID recycled between scan and kill
+  cannot be terminated. Fails closed when the live identity is unreadable.
+
+### Changed
+
+- Clearer `click.echo` messaging throughout the kill flows.
+
+### Removed
+
+- `Qodo.md`.
+
+## [0.2.0] — 2026-08-04
+
+### Added
+
+- `p` key toggles a `PATH` column showing each process's executable path, scanned lazily
+  only when the column is shown.
+- `a` key to type a port number and kill it, covering ports that were not listening when
+  the list was scanned.
+
+### Changed
+
+- The `p` refresh maps rows by port instead of by position, so a port that disappears
+  between scans cannot shift another row's data.
+
+### Security
+
+- Added explicit `permissions` to the GitHub Actions workflows, closing code-scanning
+  alert #1.
+
+### Fixed
+
+- Various Codacy, CodeRabbit, and Qodo review findings.
+
+## [0.1.0] — 2026-08-03
+
+### Added
+
+- Listening TCP port discovery with PID and process-name resolution via `psutil`.
+- Interactive picker (`questionary`) with arrow-key navigation, `Enter` to kill, `q` to
+  quit, and per-kill confirmation.
+- `--list` / `-l` plain-text table of ports, PIDs, and process names.
+- `--kill PORT` / `-k PORT` to kill a specific port, with `-y` / `--yes` to skip
+  confirmation.
+- Non-TTY fallback: bare `pkport` prints the table instead of drawing a picker.
+- `pytest` suite with `psutil` mocked, `Makefile` target, and a 3-OS CI matrix
+  (Ubuntu, Windows, macOS).
+- Release workflow building a wheel, an sdist, and a standalone Windows `.exe`
+  (PyInstaller, UPX disabled).
+- `README.md` with install paths for `uv tool`, `pipx`, `pip`, wheel, and `.exe`.
+
+[Unreleased]: https://github.com/agniveshtm/pkport/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/agniveshtm/pkport/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/agniveshtm/pkport/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/agniveshtm/pkport/releases/tag/v0.1.0
