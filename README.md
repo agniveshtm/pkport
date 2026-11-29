@@ -1,5 +1,9 @@
 # PKPORT
 
+<p align="center">
+  <img src="src/pkport/assets/logo.png" alt="pkport logo" width="180">
+</p>
+
 ```
 ██████╗ ██╗  ██╗██████╗  ██████╗ ██████╗ ████████╗
 ██╔══██╗██║ ██╔╝██╔══██╗██╔═══██╗██╔══██╗╚══██╔══╝
