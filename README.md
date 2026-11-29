@@ -1,5 +1,9 @@
 # PKPORT
 
+<p align="center">
+  <img src="src/pkport/assets/logo.png" alt="pkport logo" width="180">
+</p>
+
 ```
 ██████╗ ██╗  ██╗██████╗  ██████╗ ██████╗ ████████╗
 ██╔══██╗██║ ██╔╝██╔══██╗██╔═══██╗██╔══██╗╚══██╔══╝
@@ -116,6 +120,14 @@ Example:
 ```bash
 pkport -k 8080 -y     # kill whatever is on port 8080, no questions asked
 ```
+
+`--kill` reports the outcome through the exit code, so scripts can branch on it:
+
+| Code | Meaning |
+| ---- | ------- |
+| `0` | A process was terminated |
+| `1` | Nothing to kill — not listening, no PID, or already gone |
+| `2` | Found but not killed — protected, permission denied, declined, or no terminal for confirmation |
 
 ## Benchmark
 

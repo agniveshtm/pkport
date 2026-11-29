@@ -25,6 +25,7 @@ exe = EXE(
     a.datas,
     [],
     name='pkport',
+    icon=os.path.join(spec_dir, "src", "pkport", "assets", "logo.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

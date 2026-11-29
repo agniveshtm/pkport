@@ -38,6 +38,11 @@ PATH_COLUMN = ("PATH", 0, "<")
 # priming call followed by this wait before the second, meaningful reading.
 CPU_SAMPLE_INTERVAL = 0.1
 
+# Process exit codes for the CLI, so a script can tell a kill apart from a refusal.
+EXIT_OK = 0  # at least one process was terminated
+EXIT_NOTHING = 1  # nothing to kill: not listening, no PID, or already gone
+EXIT_BLOCKED = 2  # found, but not killed: protected, denied, declined, or no terminal
+
 
 class CustomPortRequest:
     """Sentinel: the user pressed 'a' to kill a custom (typed) port."""
@@ -156,7 +161,31 @@ def collect_listening_ports(collect_paths: bool = False) -> list[PortRow]:
     return [rows[port] for port in sorted(rows)]
 
 
-def kill_row(row: PortRow) -> str:
+@dataclass
+class KillResult:
+    """Outcome of a kill attempt: the message to show, plus what actually happened."""
+
+    message: str
+    killed: list[int] = field(default_factory=list)
+    refused: int = 0
+    denied: int = 0
+    stalled: int = 0  # terminated, but still alive after the grace period
+
+    @property
+    def exit_code(self) -> int:
+        if self.killed:
+            return EXIT_OK
+        if self.refused or self.denied or self.stalled:
+            return EXIT_BLOCKED
+        return EXIT_NOTHING
+
+    @property
+    def color(self) -> str:
+        """Green only when something actually died; every other outcome is a warning."""
+        return "green" if self.killed else "yellow"
+
+
+def kill_row(row: PortRow) -> KillResult:
     terminated = []
     denied = 0
     refused = 0
@@ -180,6 +209,7 @@ def kill_row(row: PortRow) -> str:
     else:
         killed = []
         alive = []
+    stalled = len(alive)
 
     names = ", ".join(sorted(row.names))
     if killed:
@@ -188,13 +218,19 @@ def kill_row(row: PortRow) -> str:
             suffix += f"; {len(alive)} process(es) still running"
         if refused:
             suffix += f"; {refused} system-level process(es) not killed"
-        return f"Killed PID {', '.join(map(str, killed))} ({names}) on port {row.port}{suffix}"
-    if refused:
+        message = f"Killed PID {', '.join(map(str, killed))} ({names}) on port {row.port}{suffix}"
+    elif stalled:
+        message = f"Port {row.port}: {stalled} process(es) still running after terminate()"
+    elif refused:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
-        return f"Port {row.port}: refused to kill {refused} system-level process(es){suffix}"
-    if denied:
-        return f"Port {row.port}: permission denied, {denied} process(es) not killed"
-    return f"Port {row.port}: process already gone"
+        message = f"Port {row.port}: refused to kill {refused} system-level process(es){suffix}"
+    elif denied:
+        message = f"Port {row.port}: permission denied, {denied} process(es) not killed"
+    else:
+        message = f"Port {row.port}: process already gone"
+    return KillResult(
+        message=message, killed=killed, refused=refused, denied=denied, stalled=stalled
+    )
 
 
 def is_system_process(row: PortRow) -> bool:
@@ -367,12 +403,29 @@ def resolve_port(rows: list[PortRow], port: int) -> PortRow | None:
     return row
 
 
+def print_rows(rows: list[PortRow], show_paths: bool = False) -> None:
+    click.echo(click.style(format_header(show_paths), fg="bright_black"))
+    for row in rows:
+        click.echo(format_row(row, show_paths))
+
+
 def interactive_tui(subtitle: str) -> None:
     print_banner(subtitle)
     while True:
         rows = collect_listening_ports()
         if not rows:
             click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
+            return
+        if not any(row.pids for row in rows):
+            # a picker with no selectable choice makes questionary raise on 'pointed_at'
+            click.echo(
+                click.style(
+                    "Listening TCP ports found, but none could be attributed to a process. "
+                    "Try running with elevated permissions.",
+                    fg="yellow",
+                )
+            )
+            print_rows(rows)
             return
         picked = select_row(rows, refresh_rows=lambda: collect_listening_ports(collect_paths=True))
         if picked is None:
@@ -408,12 +461,12 @@ def interactive_tui(subtitle: str) -> None:
         if confirmed is None:
             print_cancelled()
             return
-        msg = kill_row(row) if confirmed else None
+        result = kill_row(row) if confirmed else None
         # refresh the screen so the confirm/warning lines don't linger above the next list
         click.clear()
         print_banner(subtitle)
-        if msg:
-            click.echo(click.style(msg, fg="green"))
+        if result:
+            click.echo(click.style(result.message, fg=result.color))
 
 
 def list_plain(show_paths: bool = False) -> None:
@@ -421,9 +474,7 @@ def list_plain(show_paths: bool = False) -> None:
     if not rows:
         click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
         return
-    click.echo(click.style(format_header(show_paths), fg="bright_black"))
-    for row in rows:
-        click.echo(format_row(row, show_paths))
+    print_rows(rows, show_paths)
 
 
 def run(subtitle: str) -> None:
@@ -434,23 +485,26 @@ def run(subtitle: str) -> None:
         list_plain()
 
 
-def kill_port_flow(port: int, assume_yes: bool) -> None:
+def kill_port_flow(port: int, assume_yes: bool) -> int:
+    """Kill `port`; return the process exit code for the outcome."""
     print_banner(f"Kill process on port {port}")
     row = resolve_port(collect_listening_ports(), port)
     if row is None:
-        return
+        return EXIT_NOTHING
     if is_system_process(row):
         click.echo(click.style(system_warning(row), fg="yellow"))
         click.echo(click.style(f"Port {port}: refusing to kill a system-level process", fg="yellow"))
-        return
+        return EXIT_BLOCKED
     if not assume_yes:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             click.echo(click.style(f"Port {port}: confirmation needs a terminal; use -y to bypass", fg="yellow"))
-            return
+            return EXIT_BLOCKED
         if confirm_kill(row) is not True:
             print_cancelled()
-            return
-    click.echo(click.style(kill_row(row), fg="green"))
+            return EXIT_BLOCKED
+    result = kill_row(row)
+    click.echo(click.style(result.message, fg=result.color))
+    return result.exit_code
 
 
 def _list_callback(ctx, param, value):
@@ -482,8 +536,7 @@ def _list_callback(ctx, param, value):
 def main(ctx, kill, yes):
     """Discover and kill dev server ports"""
     if kill is not None:
-        kill_port_flow(kill, yes)
-        return
+        ctx.exit(kill_port_flow(kill, yes))
     run("Discover and kill dev server ports")
 
 
