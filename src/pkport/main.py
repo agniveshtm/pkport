@@ -169,14 +169,20 @@ class KillResult:
     killed: list[int] = field(default_factory=list)
     refused: int = 0
     denied: int = 0
+    stalled: int = 0  # terminated, but still alive after the grace period
 
     @property
     def exit_code(self) -> int:
         if self.killed:
             return EXIT_OK
-        if self.refused or self.denied:
+        if self.refused or self.denied or self.stalled:
             return EXIT_BLOCKED
         return EXIT_NOTHING
+
+    @property
+    def color(self) -> str:
+        """Green only when something actually died; every other outcome is a warning."""
+        return "green" if self.killed else "yellow"
 
 
 def kill_row(row: PortRow) -> KillResult:
@@ -203,6 +209,7 @@ def kill_row(row: PortRow) -> KillResult:
     else:
         killed = []
         alive = []
+    stalled = len(alive)
 
     names = ", ".join(sorted(row.names))
     if killed:
@@ -212,6 +219,8 @@ def kill_row(row: PortRow) -> KillResult:
         if refused:
             suffix += f"; {refused} system-level process(es) not killed"
         message = f"Killed PID {', '.join(map(str, killed))} ({names}) on port {row.port}{suffix}"
+    elif stalled:
+        message = f"Port {row.port}: {stalled} process(es) still running after terminate()"
     elif refused:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
         message = f"Port {row.port}: refused to kill {refused} system-level process(es){suffix}"
@@ -219,7 +228,9 @@ def kill_row(row: PortRow) -> KillResult:
         message = f"Port {row.port}: permission denied, {denied} process(es) not killed"
     else:
         message = f"Port {row.port}: process already gone"
-    return KillResult(message=message, killed=killed, refused=refused, denied=denied)
+    return KillResult(
+        message=message, killed=killed, refused=refused, denied=denied, stalled=stalled
+    )
 
 
 def is_system_process(row: PortRow) -> bool:
@@ -455,7 +466,7 @@ def interactive_tui(subtitle: str) -> None:
         click.clear()
         print_banner(subtitle)
         if result:
-            click.echo(click.style(result.message, fg="green"))
+            click.echo(click.style(result.message, fg=result.color))
 
 
 def list_plain(show_paths: bool = False) -> None:
@@ -492,7 +503,7 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
             print_cancelled()
             return EXIT_BLOCKED
     result = kill_row(row)
-    click.echo(click.style(result.message, fg="green"))
+    click.echo(click.style(result.message, fg=result.color))
     return result.exit_code
 
 

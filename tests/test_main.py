@@ -560,6 +560,33 @@ def test_kill_row_fails_closed_on_unknown_identity(monkeypatch):
     _check(msg.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {msg.exit_code}")
 
 
+def test_kill_row_reports_a_process_that_survives_terminate(monkeypatch):
+    # wait_procs timing out means the process is still alive -- not "already gone"
+    row = PortRow(port=8080, pids={123}, names={"node"})
+    proc = _FakeProcess(123)
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([], [proc]))
+
+    result = kill_row(row)
+
+    _check("still running" in result.message, f"expected a stalled message, got: {result.message!r}")
+    _check("already gone" not in result.message, f"must not claim it is gone, got: {result.message!r}")
+    _check(result.stalled == 1, f"expected stalled 1, got: {result.stalled!r}")
+    _check(result.killed == [], f"expected nothing killed, got: {result.killed!r}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_result_colors_failures_as_warnings():
+    killed = KillResult(message="Killed PID 1 (node) on port 1", killed=[1])
+    denied = KillResult(message="permission denied", denied=1)
+    gone = KillResult(message="already gone")
+    stalled = KillResult(message="still running", stalled=1)
+
+    _check(killed.color == "green", f"expected green for a kill, got: {killed.color!r}")
+    for result in (denied, gone, stalled):
+        _check(result.color == "yellow", f"expected yellow for {result.message!r}, got: {result.color!r}")
+
+
 def test_cli_bare_non_tty(monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)

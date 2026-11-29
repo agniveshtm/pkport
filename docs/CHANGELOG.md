@@ -29,6 +29,10 @@ and `pkport.exe`.
 - `pkport -l` no longer builds its header from separate hardcoded strings.
 - `pkport -k` now exits non-zero when nothing was killed (`0` killed, `1` nothing to kill,
   `2` found but blocked), so scripts can branch on the outcome instead of parsing prose.
+- A process that survives `terminate()` past the grace period is reported as still running
+  rather than "already gone", and counts as blocked rather than nothing-to-kill.
+- Kill messages are only green when something actually died; refusals and denials are shown
+  as warnings.
 - The interactive picker no longer crashes when no listening port can be attributed to a
   process; it falls back to the plain table with an explanation.
 

@@ -86,3 +86,7 @@
   questionary cannot place the pointer when every choice is disabled. `interactive_tui()`
   now detects that case and falls back to the plain table with an explanation.
 - Added a `print_rows()` helper so `list_plain()` and the fallback render through one path.
+- Addressed the CodeAnt review on PR #33: a process that survives `wait_procs()` was being
+  reported as "already gone" with exit 1, and kill messages were styled green regardless of
+  outcome. Added a `stalled` count to `KillResult` (blocked, not nothing-to-kill) and a
+  `color` property so only a real kill is green.
