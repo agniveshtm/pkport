@@ -58,7 +58,15 @@ jobs:
       - run: uv sync
       - run: uv run pyinstaller pkport.spec
       - name: Smoke test the built executable
-        run: .\dist\pkport.exe --help
+        run: |
+          .\dist\pkport.exe --help
+          $reported = (((& .\dist\pkport.exe --version) -join "`n").Trim()) -replace '^pkport, version ', ''
+          $expected = (Select-String -Path pyproject.toml -Pattern '^version = "([^"]+)"').Matches.Groups[1].Value
+          Write-Host "exe reports '$reported', pyproject.toml says '$expected'"
+          if ($reported -ne $expected) {
+            Write-Error "exe reports version '$reported' but pyproject.toml says '$expected'"
+            exit 1
+          }
       - name: Upload exe to GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:

@@ -14,6 +14,9 @@ and `pkport.exe`.
 - `CPU` column showing the primary per-process CPU percentage, right-aligned, summed
   across the PIDs sharing a port.
 - The header grows with the `PATH` column when `p` is pressed.
+- `pkport --version` reports the installed version, read from package metadata so
+  `pyproject.toml` stays the single source of truth. The standalone `.exe` bundles that
+  metadata, so it no longer says `unknown`.
 
 ### Changed
 

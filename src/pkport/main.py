@@ -1,6 +1,7 @@
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from importlib import metadata
 from time import sleep
 from typing import TypeVar, cast
 import click
@@ -69,6 +70,17 @@ SYSTEM_PID_THRESHOLD = 5
 def _low_pid_is_system(pid: int) -> bool:
     """The low-PID heuristic is Windows-specific; elsewhere rely on the name list."""
     return sys.platform == "win32" and pid < SYSTEM_PID_THRESHOLD
+
+
+def _version() -> str:
+    """The installed distribution version, so pyproject.toml stays the one source of truth.
+
+    A standalone build has no dist-info unless pkport.spec copies it in, hence the fallback.
+    """
+    try:
+        return metadata.version("pkport")
+    except metadata.PackageNotFoundError:
+        return "unknown"
 
 
 def validate_port(text: str) -> bool | str:
@@ -300,8 +312,10 @@ def select_row(
     header = questionary.Separator(format_header(state["show_paths"]))
     hint = questionary.Separator(HINT)
 
-    def build_choices() -> list:
-        choices = [header]
+    def build_choices() -> list[questionary.Choice]:
+        # annotated, otherwise the Separator seed infers list[Separator] and the rows
+        # below fail to append -- Separator is a Choice subclass, not the other way round
+        choices: list[questionary.Choice] = [header]
         for row in rows:
             label = format_row(row, state["show_paths"])
             if row.pids:
@@ -518,6 +532,7 @@ def _list_callback(ctx, param, value):
 @click.command(
     context_settings={"ignore_unknown_options": False},
 )
+@click.version_option(version=_version(), prog_name="pkport")
 @click.option(
     "--list", "-l",
     is_flag=True,

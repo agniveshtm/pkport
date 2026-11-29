@@ -16,6 +16,7 @@ from pkport.main import (
     EXIT_OK,
     KillResult,
     PortRow,
+    _version,
     collect_listening_ports,
     format_header,
     format_row,
@@ -47,7 +48,7 @@ def _conn(port, pid, status=None):
 
 
 class _FakeProcess:
-    def __init__(self, pid, name=None, exe=None, terminate_raises=None, user=None, cpu=0.0):
+    def __init__(self, pid, name=None, exe=None, terminate_raises=None, user=None, cpu: float | Exception = 0.0):
         self.pid = pid
         self._name = name
         self._exe = exe
@@ -585,6 +586,35 @@ def test_kill_result_colors_failures_as_warnings():
     _check(killed.color == "green", f"expected green for a kill, got: {killed.color!r}")
     for result in (denied, gone, stalled):
         _check(result.color == "yellow", f"expected yellow for {result.message!r}, got: {result.color!r}")
+
+
+def test_version_option_matches_pyproject(monkeypatch):
+    import tomllib
+    from pathlib import Path
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+
+    def boom(*args, **kwargs):
+        raise AssertionError("--version must not scan ports")
+
+    monkeypatch.setattr("pkport.main.collect_listening_ports", boom)
+
+    result = CliRunner().invoke(main, ["--version"])
+
+    _check(result.exit_code == 0, f"expected exit code 0, got: {result.exit_code}")
+    _check(expected in result.output, f"expected {expected!r} in output, got: {result.output!r}")
+
+
+def test_version_falls_back_when_metadata_is_missing(monkeypatch):
+    import importlib.metadata as md
+
+    def missing(name):
+        raise md.PackageNotFoundError(name)
+
+    monkeypatch.setattr("pkport.main.metadata.version", missing)
+
+    _check(_version() == "unknown", f"expected the fallback, got: {_version()!r}")
 
 
 def test_cli_bare_non_tty(monkeypatch):

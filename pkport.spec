@@ -2,13 +2,16 @@
 
 import os
 
+from PyInstaller.utils.hooks import copy_metadata
+
 spec_dir = globals().get("SPECPATH") or os.path.dirname(__file__)
 
 a = Analysis(
     ['src/pkport/main.py'],
     pathex=[os.path.join(spec_dir, "src")],
     binaries=[],
-    datas=[],
+    # the dist-info is what --version reads; without it a frozen build reports "unknown"
+    datas=copy_metadata("pkport"),
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

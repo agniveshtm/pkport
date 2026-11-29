@@ -90,3 +90,7 @@
   reported as "already gone" with exit 1, and kill messages were styled green regardless of
   outcome. Added a `stalled` count to `KillResult` (blocked, not nothing-to-kill) and a
   `color` property so only a real kill is green.
+- Fixed #19: added `--version`, read from `importlib.metadata` so `pyproject.toml` stays the
+  single source of truth. The frozen exe needed `copy_metadata("pkport")` in `pkport.spec`,
+  otherwise it reports `unknown`; `release.yml` now asserts the exe's version matches
+  `pyproject.toml` instead of only smoke-testing `--help`.
