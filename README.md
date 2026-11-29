@@ -114,6 +114,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `pkport --list` / `-l`  | List all listening TCP ports with PID and process name   |
 | `pkport --kill PORT` / `-k PORT` | Kill the process listening on `PORT`          |
 | `pkport -y` / `--yes`   | Skip the confirmation prompt (used with `--kill`)        |
+| `pkport --version`      | Print the installed version                              |
 
 Example:
 
