@@ -73,3 +73,16 @@
 - Reordered the columns to `PORT PID PROCESS USER CPU` so the owner follows the process.
 - Bootstrapped this `docs/` folder (PRD, architecture, decisions, changelog) after the
   fact — the project had run for three months without one.
+- Filed 15 backlog issues (#18–#32) from a review of what the tool still lacks: two defects
+  and thirteen features.
+
+## 2026-11-29
+
+- Fixed #18: `-k` returned `0` on every failure path, so a script could not tell a kill from
+  a refusal. `kill_row()` now returns a structured `KillResult` and `kill_port_flow()` maps
+  it to `0` killed / `1` nothing to kill / `2` found but blocked, documented in the README.
+- Fixed #26: the picker crashed with `AttributeError: 'InquirerControl' object has no
+  attribute 'pointed_at'` when no listening port could be attributed to a process, because
+  questionary cannot place the pointer when every choice is disabled. `interactive_tui()`
+  now detects that case and falls back to the plain table with an explanation.
+- Added a `print_rows()` helper so `list_plain()` and the fallback render through one path.

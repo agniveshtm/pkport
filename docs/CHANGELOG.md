@@ -27,6 +27,10 @@ and `pkport.exe`.
 ### Fixed
 
 - `pkport -l` no longer builds its header from separate hardcoded strings.
+- `pkport -k` now exits non-zero when nothing was killed (`0` killed, `1` nothing to kill,
+  `2` found but blocked), so scripts can branch on the outcome instead of parsing prose.
+- The interactive picker no longer crashes when no listening port can be attributed to a
+  process; it falls back to the plain table with an explanation.
 
 ## [0.3.0] — 2026-08-07
 

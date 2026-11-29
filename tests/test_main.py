@@ -11,10 +11,15 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from pkport.main import (
+    EXIT_BLOCKED,
+    EXIT_NOTHING,
+    EXIT_OK,
+    KillResult,
     PortRow,
     collect_listening_ports,
     format_header,
     format_row,
+    interactive_tui,
     is_system_process,
     kill_row,
     list_plain,
@@ -499,9 +504,11 @@ def test_kill_row_success(monkeypatch):
 
     msg = kill_row(row)
 
-    _check("Killed" in msg, f"expected 'Killed' in message, got: {msg!r}")
-    _check("8080" in msg, f"expected port 8080 in message, got: {msg!r}")
-    _check("123" in msg, f"expected pid 123 in message, got: {msg!r}")
+    _check("Killed" in msg.message, f"expected 'Killed' in message, got: {msg.message!r}")
+    _check("8080" in msg.message, f"expected port 8080 in message, got: {msg.message!r}")
+    _check("123" in msg.message, f"expected pid 123 in message, got: {msg.message!r}")
+    _check(msg.killed == [123], f"expected pid 123 killed, got: {msg.killed!r}")
+    _check(msg.exit_code == EXIT_OK, f"expected EXIT_OK, got: {msg.exit_code}")
 
 
 def test_kill_row_access_denied(monkeypatch):
@@ -511,7 +518,8 @@ def test_kill_row_access_denied(monkeypatch):
 
     msg = kill_row(row)
 
-    _check("permission denied" in msg, f"expected 'permission denied' in message, got: {msg!r}")
+    _check("permission denied" in msg.message, f"expected 'permission denied' in message, got: {msg.message!r}")
+    _check(msg.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {msg.exit_code}")
 
 
 def test_kill_row_no_such_process(monkeypatch):
@@ -521,7 +529,8 @@ def test_kill_row_no_such_process(monkeypatch):
 
     msg = kill_row(row)
 
-    _check("already gone" in msg, f"expected 'already gone' in message, got: {msg!r}")
+    _check("already gone" in msg.message, f"expected 'already gone' in message, got: {msg.message!r}")
+    _check(msg.exit_code == EXIT_NOTHING, f"expected EXIT_NOTHING, got: {msg.exit_code}")
 
 
 def test_kill_row_refuses_recycled_system_pid(monkeypatch):
@@ -533,8 +542,9 @@ def test_kill_row_refuses_recycled_system_pid(monkeypatch):
 
     msg = kill_row(row)
 
-    _check("refused" in msg, f"expected a refusal, got: {msg!r}")
+    _check("refused" in msg.message, f"expected a refusal, got: {msg.message!r}")
     _check(proc.terminated == 0, f"expected no terminate call, got: {proc.terminated} calls")
+    _check(msg.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {msg.exit_code}")
 
 
 def test_kill_row_fails_closed_on_unknown_identity(monkeypatch):
@@ -545,8 +555,9 @@ def test_kill_row_fails_closed_on_unknown_identity(monkeypatch):
 
     msg = kill_row(row)
 
-    _check("refused" in msg, f"expected a refusal, got: {msg!r}")
+    _check("refused" in msg.message, f"expected a refusal, got: {msg.message!r}")
     _check(proc.terminated == 0, f"expected no terminate call, got: {proc.terminated} calls")
+    _check(msg.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {msg.exit_code}")
 
 
 def test_cli_bare_non_tty(monkeypatch):
@@ -578,7 +589,7 @@ def test_cli_kill_nonexistent_port(monkeypatch):
 
     result = CliRunner().invoke(main, ["--kill", "9999", "-y"])
 
-    _check(result.exit_code == 0, f"expected exit code 0, got: {result.exit_code}")
+    _check(result.exit_code == EXIT_NOTHING, f"expected EXIT_NOTHING, got: {result.exit_code}")
     _check(
         "no TCP process is listening" in result.output,
         f"expected 'no TCP process is listening' in output, got: {result.output!r}",
@@ -591,12 +602,82 @@ def test_cli_kill_system_port_refuses(monkeypatch):
 
     result = CliRunner().invoke(main, ["--kill", "135", "-y"])
 
-    _check(result.exit_code == 0, f"expected exit code 0, got: {result.exit_code}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
     _check(
         "system-level process" in result.output,
         f"expected a refusal in output, got: {result.output!r}",
     )
     _check("Killed" not in result.output, f"expected no kill, got: {result.output!r}")
+
+
+def test_cli_kill_success_exits_zero(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: rows)
+    monkeypatch.setattr(
+        "pkport.main.kill_row",
+        lambda row: KillResult(message="Killed PID 123 (node) on port 8080", killed=[123]),
+    )
+
+    result = CliRunner().invoke(main, ["--kill", "8080", "-y"])
+
+    _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
+    _check("Killed" in result.output, f"expected the result message, got: {result.output!r}")
+
+
+def test_cli_kill_blocked_still_exits_nonzero(monkeypatch):
+    # permission denied must not look like success to a script
+    rows = [PortRow(port=8080, pids={123}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: rows)
+    monkeypatch.setattr(
+        "pkport.main.kill_row",
+        lambda row: KillResult(message="Port 8080: permission denied, 1 process(es) not killed", denied=1),
+    )
+
+    result = CliRunner().invoke(main, ["--kill", "8080", "-y"])
+
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_cli_kill_without_tty_and_without_yes_exits_nonzero(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: rows)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
+
+    result = CliRunner().invoke(main, ["--kill", "8080"])
+
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+    _check(
+        "confirmation needs a terminal" in result.output,
+        f"expected the terminal warning, got: {result.output!r}",
+    )
+
+
+def test_interactive_tui_without_resolvable_pids_does_not_crash(monkeypatch):
+    # regression: questionary raises AttributeError when every choice is disabled
+    rows = [
+        PortRow(port=3000, names=set()),
+        PortRow(port=8080, names=set()),
+    ]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    lines = []
+    monkeypatch.setattr(
+        "pkport.main.click.echo", lambda msg="", **kwargs: lines.append(msg)
+    )
+
+    def boom(*args, **kwargs):
+        raise AssertionError("select_row must not be reached with no selectable row")
+
+    monkeypatch.setattr("pkport.main.select_row", boom)
+
+    interactive_tui("Discover and kill dev server ports")
+
+    output = "\n".join(str(line) for line in lines)
+    _check(
+        "none could be attributed to a process" in output,
+        f"expected an explanation, got: {output!r}",
+    )
+    _check("3000" in output and "8080" in output, f"expected the table, got: {output!r}")
 
 
 def test_select_row_toggle_paths_refresh_by_port():
