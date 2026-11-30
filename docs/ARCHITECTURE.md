@@ -182,7 +182,13 @@ Two deliberate constraints:
 own* previous call, so a reused `Process` object measures the real elapsed interval
 (2s here), while a freshly built one reports `0.0` until primed again. That also makes
 the live number steadier than a single 0.1s slice. Dead PIDs are evicted on each pass;
-a row whose process vanished shows `?` rather than a stale percentage.
+`AccessDenied` is not death, so the entry is kept and retried on the next tick, and a row
+whose process vanished or cannot be read shows `?` rather than a stale percentage.
+
+Because the tick and the `p` rescan run on different threads, `ProcCache` carries one
+`RLock` that every cache operation and both sampling paths take — two callers of
+`cpu_percent()` on the same object would corrupt each other's baseline, and a rescan
+mutating the dicts mid-iteration is a crash.
 
 ## Terminal hygiene
 

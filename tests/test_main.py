@@ -763,6 +763,36 @@ def test_collect_prunes_processes_that_stopped_listening(monkeypatch):
     _check(123 not in cache.procs, f"expected the dead pid to be evicted, got: {cache.procs!r}")
 
 
+def test_denied_cpu_keeps_the_entry_so_it_can_recover(monkeypatch):
+    """A denial is not death: the pid stays cached and the row reads '?' until it clears."""
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _FakeProcess(pid, cpu=psutil.AccessDenied(pid=pid))
+    )
+    cache = ProcCache()
+    cache.get(4242)
+
+    samples = _sample_cpu(cache)
+
+    _check(samples == {}, f"expected no sample while denied, got: {samples!r}")
+    _check(4242 in cache.procs, "expected the pid to stay cached so a later tick can retry")
+    _check(4242 not in cache.primed, "expected the pid to stay unprimed")
+
+
+def test_vanished_process_is_evicted(monkeypatch):
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process",
+        lambda pid: _FakeProcess(pid, cpu=psutil.NoSuchProcess(pid=pid)),
+    )
+    cache = ProcCache()
+    cache.get(4242)
+
+    _sample_cpu(cache)
+
+    _check(4242 not in cache.procs, "expected a dead pid to be evicted")
+
+
 def test_sampling_waits_for_a_rescan_in_flight(monkeypatch):
     """The tick thread and the p-toggle rescan share one cache; they must not overlap."""
     monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)

@@ -175,21 +175,29 @@ def _sample_cpu(cache: ProcCache) -> dict[int, float]:
     with cache.lock:
         fresh = [pid for pid in cache.procs if pid not in cache.primed]
         for pid in fresh:
-            if _safe_attr(cache.procs[pid].cpu_percent) is None:
+            try:
+                # the priming call always reports 0.0; it exists to start the clock
+                cache.procs[pid].cpu_percent()
+            except psutil.NoSuchProcess:
                 cache.forget(pid)
+            except psutil.AccessDenied:
+                pass  # still listening, just unreadable now; retried on a later tick
             else:
                 cache.primed.add(pid)
         if fresh:
-            # prime calls all report 0.0, so the second reading needs an interval to span
             sleep(CPU_SAMPLE_INTERVAL)
 
         samples: dict[int, float] = {}
         for pid, proc in list(cache.procs.items()):
-            value = _safe_attr(proc.cpu_percent)
-            if value is None:
-                cache.forget(pid)  # gone or unreadable; re-primed if it comes back
-            else:
-                samples[pid] = value
+            if pid not in cache.primed:
+                # priming was denied, so any value here would be the meaningless 0.0
+                continue
+            try:
+                samples[pid] = proc.cpu_percent()
+            except psutil.NoSuchProcess:
+                cache.forget(pid)
+            except psutil.AccessDenied:
+                pass  # not death: the row reads '?' and recovers without a rescan
         return samples
 
 
