@@ -1,4 +1,5 @@
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import metadata
@@ -38,6 +39,12 @@ PATH_COLUMN = ("PATH", 0, "<")
 # cpu_percent() reports 0.0 on its first call for a process, so the value needs a
 # priming call followed by this wait before the second, meaningful reading.
 CPU_SAMPLE_INTERVAL = 0.1
+
+# How often the open picker re-reads CPU for the rows already on screen. A warm
+# ProcCache makes this a single pass with no priming sleep, but each pass still
+# costs one cpu_times() read per process: measured 100-300ms per tick for ~30
+# processes on Windows with EDR active, hence 2s rather than a tighter cadence.
+CPU_REFRESH_INTERVAL = 2.0
 
 # Process exit codes for the CLI, so a script can tell a kill apart from a refusal.
 EXIT_OK = 0  # at least one process was terminated
@@ -121,23 +128,66 @@ def _safe_attr(read: Callable[[], _T]) -> _T | None:
         return None
 
 
-def _prime_and_sample_cpu(procs: dict[int, psutil.Process]) -> dict[int, float]:
-    """Prime every process, wait, then read the second (meaningful) CPU sample."""
-    primed = {pid: proc for pid, proc in procs.items() if _safe_attr(proc.cpu_percent) is not None}
-    if not primed:
-        return {}
-    sleep(CPU_SAMPLE_INTERVAL)
+@dataclass
+class ProcCache:
+    """One `psutil.Process` per PID, kept alive across scans.
+
+    Reusing the object is what makes live sampling cheap: `cpu_percent()` reports
+    the delta since *its own* previous call, so a reused object measures the real
+    elapsed interval, while a freshly built one reports 0.0 until primed again.
+    """
+
+    procs: dict[int, psutil.Process] = field(default_factory=dict)
+    primed: set[int] = field(default_factory=set)
+
+    def get(self, pid: int) -> psutil.Process | None:
+        proc = self.procs.get(pid)
+        if proc is not None:
+            return proc
+        try:
+            proc = psutil.Process(pid)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return None
+        self.procs[pid] = proc
+        return proc
+
+    def forget(self, pid: int) -> None:
+        self.procs.pop(pid, None)
+        self.primed.discard(pid)
+
+    def keep_only(self, alive: set[int]) -> None:
+        for pid in [pid for pid in self.procs if pid not in alive]:
+            self.forget(pid)
+
+
+def _sample_cpu(cache: ProcCache) -> dict[int, float]:
+    """CPU percent per PID; PIDs seen for the first time are primed before sampling."""
+    fresh = [pid for pid in cache.procs if pid not in cache.primed]
+    for pid in fresh:
+        if _safe_attr(cache.procs[pid].cpu_percent) is None:
+            cache.forget(pid)
+        else:
+            cache.primed.add(pid)
+    if fresh:
+        # prime calls all report 0.0, so the second reading needs an interval to span
+        sleep(CPU_SAMPLE_INTERVAL)
+
     samples: dict[int, float] = {}
-    for pid, proc in primed.items():
+    for pid, proc in list(cache.procs.items()):
         value = _safe_attr(proc.cpu_percent)
-        if value is not None:
+        if value is None:
+            cache.forget(pid)  # gone or unreadable; re-primed if it comes back
+        else:
             samples[pid] = value
     return samples
 
 
-def collect_listening_ports(collect_paths: bool = False) -> list[PortRow]:
+def collect_listening_ports(
+    collect_paths: bool = False, cache: ProcCache | None = None
+) -> list[PortRow]:
+    cache = cache if cache is not None else ProcCache()
     rows: dict[int, PortRow] = {}
-    procs: dict[int, psutil.Process] = {}
+    seen: set[int] = set()
     for conn in psutil.net_connections(kind="tcp"):
         if conn.status != psutil.CONN_LISTEN:
             continue
@@ -148,13 +198,10 @@ def collect_listening_ports(collect_paths: bool = False) -> list[PortRow]:
         if conn.pid is None:
             continue
         row.pids.add(conn.pid)
-        proc = procs.get(conn.pid)
+        seen.add(conn.pid)
+        proc = cache.get(conn.pid)
         if proc is None:
-            try:
-                proc = psutil.Process(conn.pid)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-            procs[conn.pid] = proc
+            continue
         name = _safe_attr(proc.name)
         if name is not None:
             row.names.add(name)
@@ -166,7 +213,8 @@ def collect_listening_ports(collect_paths: bool = False) -> list[PortRow]:
         if user is not None:
             row.users.add(user)
 
-    samples = _prime_and_sample_cpu(procs)
+    cache.keep_only(seen)
+    samples = _sample_cpu(cache)
     for row in rows.values():
         known = [samples[pid] for pid in row.pids if pid in samples]
         row.cpu = sum(known) if known else None
@@ -304,24 +352,48 @@ def format_row(row: PortRow, show_paths: bool = False) -> str:
     return _format_cells(_cells(row, show_paths), show_paths)
 
 
+def apply_cpu_update(
+    choices_by_port: dict[int, questionary.Choice],
+    samples: dict[int, float],
+    show_paths: bool,
+) -> None:
+    """Refresh only the CPU column of the rows already on screen.
+
+    Row identity and order are never touched, so the pointer cannot end up on a
+    different process than the one the user aimed at.
+    """
+    for choice in choices_by_port.values():
+        row = choice.value
+        if not isinstance(row, PortRow):
+            continue
+        known = [samples[pid] for pid in row.pids if pid in samples]
+        row.cpu = sum(known) if known else None
+        choice.title = format_row(row, show_paths)
+
+
 def select_row(
     rows: list[PortRow],
     refresh_rows: Callable[[], list[PortRow]] | None = None,
+    refresh_cpu: Callable[[], dict[int, float]] | None = None,
 ) -> PortRow | CustomPortRequest | None:
     state = {"show_paths": False}
     header = questionary.Separator(format_header(state["show_paths"]))
     hint = questionary.Separator(HINT)
+    live: dict[int, questionary.Choice] = {}
 
     def build_choices() -> list[questionary.Choice]:
         # annotated, otherwise the Separator seed infers list[Separator] and the rows
         # below fail to append -- Separator is a Choice subclass, not the other way round
         choices: list[questionary.Choice] = [header]
+        live.clear()
         for row in rows:
             label = format_row(row, state["show_paths"])
             if row.pids:
-                choices.append(questionary.Choice(title=label, value=row))
+                choice = questionary.Choice(title=label, value=row)
+                live[row.port] = choice
             else:
-                choices.append(questionary.Choice(title=label, disabled="cannot resolve pid"))
+                choice = questionary.Choice(title=label, disabled="cannot resolve pid")
+            choices.append(choice)
         choices.append(hint)
         return choices
 
@@ -334,6 +406,19 @@ def select_row(
     )
 
     bindings = cast(KeyBindings, question.application.key_bindings)
+
+    stop = threading.Event()
+    if refresh_cpu is not None:
+        app = question.application
+
+        def tick() -> None:
+            # a daemon thread because prompt_toolkit's background tasks need the event
+            # loop, which questionary owns; invalidate() is safe to call from a thread
+            while not stop.wait(CPU_REFRESH_INTERVAL):
+                apply_cpu_update(live, refresh_cpu(), state["show_paths"])
+                app.invalidate()
+
+        threading.Thread(target=tick, name="pkport-cpu-tick", daemon=True).start()
 
     def inquirer_control(event):
         return next(
@@ -383,7 +468,10 @@ def select_row(
         # row's text is not appended to the "? Select a port to kill" line
         event.app.exit(result=ic.get_pointed_at().value if ic else None)
 
-    return question.ask(kbi_msg="")
+    try:
+        return question.ask(kbi_msg="")
+    finally:
+        stop.set()
 
 
 def confirm_kill(row: PortRow) -> bool | None:
@@ -425,8 +513,9 @@ def print_rows(rows: list[PortRow], show_paths: bool = False) -> None:
 
 def interactive_tui(subtitle: str) -> None:
     print_banner(subtitle)
+    cache = ProcCache()
     while True:
-        rows = collect_listening_ports()
+        rows = collect_listening_ports(cache=cache)
         if not rows:
             click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
             return
@@ -441,7 +530,12 @@ def interactive_tui(subtitle: str) -> None:
             )
             print_rows(rows)
             return
-        picked = select_row(rows, refresh_rows=lambda: collect_listening_ports(collect_paths=True))
+        picked = select_row(
+            rows,
+            refresh_rows=lambda: collect_listening_ports(collect_paths=True, cache=cache),
+            # CPU-only: skips the per-process name/owner reads a full scan repeats
+            refresh_cpu=lambda: _sample_cpu(cache),
+        )
         if picked is None:
             print_cancelled()
             return

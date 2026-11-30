@@ -52,8 +52,8 @@ chosen and the guardrail has cleared it.
 flowchart TD
     conns["psutil.net_connections(kind='tcp')"] --> listen["filter status == CONN_LISTEN"]
     listen --> group["group by laddr.port into PortRow"]
-    group --> procs["one psutil.Process per PID, cached in procs"]
-    procs --> cpu["CPU pass: prime every PID, sleep(CPU_SAMPLE_INTERVAL), sample again"]
+    group --> procs["one psutil.Process per PID, from a ProcCache kept across scans"]
+    procs --> cpu["CPU pass: prime unseen PIDs, sleep only if any were primed, then sample"]
     cpu --> agg["row.cpu = sum of readable samples, else None"]
     agg --> render["COLUMNS spec then format_header() / format_row()"]
     render --> tuichoice["TUI choice titles"]
@@ -159,6 +159,30 @@ right-aligned so percentages line up; the rest are left-aligned.
 
 `p` rebuilds titles by mapping refreshed rows **by port**, not by position, so a
 disappearing port cannot shift the wrong data into a row.
+
+### Live CPU
+
+While the picker is open, a daemon thread re-samples CPU every
+`CPU_REFRESH_INTERVAL` and calls `application.invalidate()` — documented as the
+thread-safe way to trigger a repaint. A thread rather than prompt_toolkit's
+`create_background_task()` because that needs a running event loop, which questionary
+owns; it is also documented as not threadsafe.
+
+Two deliberate constraints:
+
+- **CPU only.** The tick calls `_sample_cpu()` alone, skipping the per-process
+  `name`/`username`/`exe` reads a full scan repeats. That is roughly a third of the
+  cost of a rescan.
+- **Never reorders.** `apply_cpu_update()` rewrites the CPU column of the rows already
+  on screen and touches nothing else. Rows are never added, removed, or sorted, so the
+  pointer cannot end up on a different process than the one the user aimed at — the one
+  failure mode that would actually matter in a kill tool.
+
+`ProcCache` is what makes this affordable. `cpu_percent()` returns the delta since *its
+own* previous call, so a reused `Process` object measures the real elapsed interval
+(2s here), while a freshly built one reports `0.0` until primed again. That also makes
+the live number steadier than a single 0.1s slice. Dead PIDs are evicted on each pass;
+a row whose process vanished shows `?` rather than a stale percentage.
 
 ## Terminal hygiene
 

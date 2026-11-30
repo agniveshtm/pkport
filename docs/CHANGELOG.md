@@ -26,6 +26,11 @@ and `pkport.exe`.
   own column instead of dropping the row.
 - A full scan is slower by roughly the CPU sampling interval plus two `cpu_times()` reads
   per process (~0.7s for 34 processes on a Windows machine with EDR active).
+- The picker's `CPU` column now refreshes every 2 seconds while the list is open, and each
+  value is an average over that interval rather than a single 100ms slice — steadier, and
+  closer to what `top` reports.
+- Rescans reuse cached `psutil.Process` objects, so pressing `p` no longer re-primes every
+  process and skips the sampling sleep when nothing is new.
 
 ### Fixed
 

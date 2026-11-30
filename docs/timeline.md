@@ -94,3 +94,9 @@
   single source of truth. The frozen exe needed `copy_metadata("pkport")` in `pkport.spec`,
   otherwise it reports `unknown`; `release.yml` now asserts the exe's version matches
   `pyproject.toml` instead of only smoke-testing `--help`.
+- Made the picker's CPU column live (option B from the feasibility study): a `ProcCache`
+  keeps one `psutil.Process` per PID so `cpu_percent()` deltas span the real elapsed
+  interval, and a daemon thread re-samples CPU-only every 2s then calls
+  `app.invalidate()`. Rows are never reordered, so the pointer cannot land on a different
+  process than the one aimed at. Measured 100-300ms per tick for ~30 processes, so 2s
+  rather than the 1s the estimate assumed.
