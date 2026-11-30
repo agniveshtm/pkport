@@ -21,6 +21,7 @@ from pkport.main import (
     KillResult,
     PortRow,
     ProcCache,
+    _sample_cpu,
     _version,
     apply_cpu_update,
     collect_listening_ports,
@@ -760,6 +761,33 @@ def test_collect_prunes_processes_that_stopped_listening(monkeypatch):
     collect_listening_ports(cache=cache)
 
     _check(123 not in cache.procs, f"expected the dead pid to be evicted, got: {cache.procs!r}")
+
+
+def test_sampling_waits_for_a_rescan_in_flight(monkeypatch):
+    """The tick thread and the p-toggle rescan share one cache; they must not overlap."""
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+    cache = ProcCache()
+    cache.get(4242)
+    holding = threading.Event()
+    released = threading.Event()
+
+    def hold_the_cache():
+        with cache.lock:
+            holding.set()
+            time.sleep(0.3)
+            released.set()
+
+    worker = threading.Thread(target=hold_the_cache)
+    worker.start()
+    holding.wait(timeout=2)
+
+    _sample_cpu(cache)
+    # sampled before the holder finished => the lock was not honoured
+    finished_first = released.is_set()
+    worker.join(timeout=2)
+
+    _check(finished_first, "_sample_cpu returned while a rescan still held the cache")
 
 
 def test_apply_cpu_update_refreshes_titles_in_place():

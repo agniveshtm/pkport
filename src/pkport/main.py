@@ -135,90 +135,102 @@ class ProcCache:
     Reusing the object is what makes live sampling cheap: `cpu_percent()` reports
     the delta since *its own* previous call, so a reused object measures the real
     elapsed interval, while a freshly built one reports 0.0 until primed again.
+
+    The picker samples this cache from a background thread while `p` can trigger a
+    full rescan on the UI thread, so every operation runs under `lock`: the dicts
+    must not be mutated mid-iteration, and two threads calling `cpu_percent()` on
+    the same object corrupt each other's baseline (a saturated process was measured
+    at 66% instead of ~100%). RLock because a rescan nests `_sample_cpu()`.
     """
 
     procs: dict[int, psutil.Process] = field(default_factory=dict)
     primed: set[int] = field(default_factory=set)
+    lock: threading.RLock = field(default_factory=threading.RLock)
 
     def get(self, pid: int) -> psutil.Process | None:
-        proc = self.procs.get(pid)
-        if proc is not None:
+        with self.lock:
+            proc = self.procs.get(pid)
+            if proc is not None:
+                return proc
+            try:
+                proc = psutil.Process(pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                return None
+            self.procs[pid] = proc
             return proc
-        try:
-            proc = psutil.Process(pid)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            return None
-        self.procs[pid] = proc
-        return proc
 
     def forget(self, pid: int) -> None:
-        self.procs.pop(pid, None)
-        self.primed.discard(pid)
+        with self.lock:
+            self.procs.pop(pid, None)
+            self.primed.discard(pid)
 
     def keep_only(self, alive: set[int]) -> None:
-        for pid in [pid for pid in self.procs if pid not in alive]:
-            self.forget(pid)
+        with self.lock:
+            for pid in [pid for pid in self.procs if pid not in alive]:
+                self.forget(pid)
 
 
 def _sample_cpu(cache: ProcCache) -> dict[int, float]:
     """CPU percent per PID; PIDs seen for the first time are primed before sampling."""
-    fresh = [pid for pid in cache.procs if pid not in cache.primed]
-    for pid in fresh:
-        if _safe_attr(cache.procs[pid].cpu_percent) is None:
-            cache.forget(pid)
-        else:
-            cache.primed.add(pid)
-    if fresh:
-        # prime calls all report 0.0, so the second reading needs an interval to span
-        sleep(CPU_SAMPLE_INTERVAL)
+    with cache.lock:
+        fresh = [pid for pid in cache.procs if pid not in cache.primed]
+        for pid in fresh:
+            if _safe_attr(cache.procs[pid].cpu_percent) is None:
+                cache.forget(pid)
+            else:
+                cache.primed.add(pid)
+        if fresh:
+            # prime calls all report 0.0, so the second reading needs an interval to span
+            sleep(CPU_SAMPLE_INTERVAL)
 
-    samples: dict[int, float] = {}
-    for pid, proc in list(cache.procs.items()):
-        value = _safe_attr(proc.cpu_percent)
-        if value is None:
-            cache.forget(pid)  # gone or unreadable; re-primed if it comes back
-        else:
-            samples[pid] = value
-    return samples
+        samples: dict[int, float] = {}
+        for pid, proc in list(cache.procs.items()):
+            value = _safe_attr(proc.cpu_percent)
+            if value is None:
+                cache.forget(pid)  # gone or unreadable; re-primed if it comes back
+            else:
+                samples[pid] = value
+        return samples
 
 
 def collect_listening_ports(
     collect_paths: bool = False, cache: ProcCache | None = None
 ) -> list[PortRow]:
     cache = cache if cache is not None else ProcCache()
-    rows: dict[int, PortRow] = {}
-    seen: set[int] = set()
-    for conn in psutil.net_connections(kind="tcp"):
-        if conn.status != psutil.CONN_LISTEN:
-            continue
-        port = getattr(conn.laddr, "port", None)
-        if port is None:
-            continue
-        row = rows.setdefault(port, PortRow(port=port))
-        if conn.pid is None:
-            continue
-        row.pids.add(conn.pid)
-        seen.add(conn.pid)
-        proc = cache.get(conn.pid)
-        if proc is None:
-            continue
-        name = _safe_attr(proc.name)
-        if name is not None:
-            row.names.add(name)
-        if collect_paths:
-            path = _safe_attr(proc.exe)
-            if path is not None:
-                row.paths.add(path)
-        user = _safe_attr(proc.username)
-        if user is not None:
-            row.users.add(user)
+    with cache.lock:
+        rows: dict[int, PortRow] = {}
+        seen: set[int] = set()
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status != psutil.CONN_LISTEN:
+                continue
+            port = getattr(conn.laddr, "port", None)
+            if port is None:
+                continue
+            row = rows.setdefault(port, PortRow(port=port))
+            if conn.pid is None:
+                continue
+            row.pids.add(conn.pid)
+            seen.add(conn.pid)
+            proc = cache.get(conn.pid)
+            if proc is None:
+                continue
+            name = _safe_attr(proc.name)
+            if name is not None:
+                row.names.add(name)
+            if collect_paths:
+                path = _safe_attr(proc.exe)
+                if path is not None:
+                    row.paths.add(path)
+            user = _safe_attr(proc.username)
+            if user is not None:
+                row.users.add(user)
 
-    cache.keep_only(seen)
-    samples = _sample_cpu(cache)
-    for row in rows.values():
-        known = [samples[pid] for pid in row.pids if pid in samples]
-        row.cpu = sum(known) if known else None
-    return [rows[port] for port in sorted(rows)]
+        cache.keep_only(seen)
+        samples = _sample_cpu(cache)
+        for row in rows.values():
+            known = [samples[pid] for pid in row.pids if pid in samples]
+            row.cpu = sum(known) if known else None
+        return [rows[port] for port in sorted(rows)]
 
 
 @dataclass
