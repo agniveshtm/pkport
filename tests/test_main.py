@@ -1,4 +1,6 @@
 import sys
+import threading
+import time
 from types import SimpleNamespace
 
 import psutil
@@ -10,13 +12,18 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from questionary.prompts.common import InquirerControl
+
 from pkport.main import (
     EXIT_BLOCKED,
     EXIT_NOTHING,
     EXIT_OK,
     KillResult,
     PortRow,
+    ProcCache,
+    _sample_cpu,
     _version,
+    apply_cpu_update,
     collect_listening_ports,
     format_header,
     format_row,
@@ -102,6 +109,12 @@ class _TrackingProcess(_FakeProcess):
 def _check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def _title(choice) -> str:
+    """Choice.title is str | FormattedText; pkport only ever sets a plain string."""
+    title = choice.title
+    return title if isinstance(title, str) else ""
 
 
 def test_collect_listening_ports_normal(monkeypatch):
@@ -399,7 +412,7 @@ def test_list_plain_with_paths(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}, paths={r"C:\node.exe"}),
         PortRow(port=8080, pids={123}, names={"python"}, paths={r"C:\python.exe"}),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -416,7 +429,7 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
     rows = [
         PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=1.5),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -431,7 +444,7 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
 
 def test_list_plain_header_matches_row_width(monkeypatch):
     rows = [PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=99.9)]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -620,7 +633,7 @@ def test_version_falls_back_when_metadata_is_missing(monkeypatch):
 def test_cli_bare_non_tty(monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: [])
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: [])
 
     result = CliRunner().invoke(main, [])
 
@@ -633,7 +646,7 @@ def test_cli_list_flag(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}),
         PortRow(port=8080, pids={123}, names={"python"}),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
 
     result = CliRunner().invoke(main, ["--list"])
 
@@ -642,7 +655,7 @@ def test_cli_list_flag(monkeypatch):
 
 
 def test_cli_kill_nonexistent_port(monkeypatch):
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: [])
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: [])
 
     result = CliRunner().invoke(main, ["--kill", "9999", "-y"])
 
@@ -655,7 +668,7 @@ def test_cli_kill_nonexistent_port(monkeypatch):
 
 def test_cli_kill_system_port_refuses(monkeypatch):
     rows = [PortRow(port=135, pids={1684}, names={"svchost.exe"})]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
 
     result = CliRunner().invoke(main, ["--kill", "135", "-y"])
 
@@ -669,7 +682,7 @@ def test_cli_kill_system_port_refuses(monkeypatch):
 
 def test_cli_kill_success_exits_zero(monkeypatch):
     rows = [PortRow(port=8080, pids={123}, names={"node"})]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
     monkeypatch.setattr(
         "pkport.main.kill_row",
         lambda row: KillResult(message="Killed PID 123 (node) on port 8080", killed=[123]),
@@ -684,7 +697,7 @@ def test_cli_kill_success_exits_zero(monkeypatch):
 def test_cli_kill_blocked_still_exits_nonzero(monkeypatch):
     # permission denied must not look like success to a script
     rows = [PortRow(port=8080, pids={123}, names={"node"})]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
     monkeypatch.setattr(
         "pkport.main.kill_row",
         lambda row: KillResult(message="Port 8080: permission denied, 1 process(es) not killed", denied=1),
@@ -697,7 +710,7 @@ def test_cli_kill_blocked_still_exits_nonzero(monkeypatch):
 
 def test_cli_kill_without_tty_and_without_yes_exits_nonzero(monkeypatch):
     rows = [PortRow(port=8080, pids={123}, names={"node"})]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
 
@@ -710,13 +723,177 @@ def test_cli_kill_without_tty_and_without_yes_exits_nonzero(monkeypatch):
     )
 
 
+def test_collect_reuses_process_objects_across_scans(monkeypatch):
+    conns = [_conn(8080, 123)]
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": conns)
+    created = []
+
+    def factory(pid):
+        proc = _FakeProcess(pid, cpu=0.0)
+        created.append(proc)
+        return proc
+
+    monkeypatch.setattr("pkport.main.psutil.Process", factory)
+    sleeps = []
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: sleeps.append(seconds))
+
+    cache = ProcCache()
+    collect_listening_ports(cache=cache)
+    created[0]._cpu = 42.0  # time passed and the process got busy
+    rows = collect_listening_ports(cache=cache)
+
+    _check(len(created) == 1, f"expected one Process object reused, got {len(created)}")
+    _check(len(sleeps) == 1, f"expected priming only on the first scan, got: {sleeps!r}")
+    _check(rows[0].cpu == 42.0, f"expected the second sample, got: {rows[0].cpu!r}")
+
+
+def test_collect_prunes_processes_that_stopped_listening(monkeypatch):
+    conns = [_conn(8080, 123)]
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": conns)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
+
+    cache = ProcCache()
+    collect_listening_ports(cache=cache)
+    _check(123 in cache.procs, "expected the pid to be cached")
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": [_conn(8080, None)])
+    collect_listening_ports(cache=cache)
+
+    _check(123 not in cache.procs, f"expected the dead pid to be evicted, got: {cache.procs!r}")
+
+
+def test_denied_cpu_keeps_the_entry_so_it_can_recover(monkeypatch):
+    """A denial is not death: the pid stays cached and the row reads '?' until it clears."""
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _FakeProcess(pid, cpu=psutil.AccessDenied(pid=pid))
+    )
+    cache = ProcCache()
+    cache.get(4242)
+
+    samples = _sample_cpu(cache)
+
+    _check(samples == {}, f"expected no sample while denied, got: {samples!r}")
+    _check(4242 in cache.procs, "expected the pid to stay cached so a later tick can retry")
+    _check(4242 not in cache.primed, "expected the pid to stay unprimed")
+
+
+def test_vanished_process_is_evicted(monkeypatch):
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process",
+        lambda pid: _FakeProcess(pid, cpu=psutil.NoSuchProcess(pid=pid)),
+    )
+    cache = ProcCache()
+    cache.get(4242)
+
+    _sample_cpu(cache)
+
+    _check(4242 not in cache.procs, "expected a dead pid to be evicted")
+
+
+def test_sampling_waits_for_a_rescan_in_flight(monkeypatch):
+    """The tick thread and the p-toggle rescan share one cache; they must not overlap."""
+    monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+    cache = ProcCache()
+    cache.get(4242)
+    holding = threading.Event()
+    released = threading.Event()
+
+    def hold_the_cache():
+        with cache.lock:
+            holding.set()
+            time.sleep(0.3)
+            released.set()
+
+    worker = threading.Thread(target=hold_the_cache)
+    worker.start()
+    holding.wait(timeout=2)
+
+    _sample_cpu(cache)
+    # sampled before the holder finished => the lock was not honoured
+    finished_first = released.is_set()
+    worker.join(timeout=2)
+
+    _check(finished_first, "_sample_cpu returned while a rescan still held the cache")
+
+
+def test_apply_cpu_update_refreshes_titles_in_place():
+    row = PortRow(port=8080, pids={123}, names={"node"}, users={"agniv"}, cpu=1.0)
+    choice = questionary.Choice(title=format_row(row), value=row)
+
+    apply_cpu_update({8080: choice}, {123: 99.5}, False)
+
+    _check("99.5%" in _title(choice), f"expected the new CPU in the title, got: {_title(choice)!r}")
+    _check(row.cpu == 99.5, f"expected the row to carry the sample, got: {row.cpu!r}")
+    _check(choice.value is row, "expected the row identity to be untouched")
+
+
+def test_apply_cpu_update_never_reorders_or_replaces_rows():
+    rows = [
+        PortRow(port=3000, pids={1}, names={"a"}, cpu=1.0),
+        PortRow(port=8080, pids={2}, names={"b"}, cpu=2.0),
+    ]
+    choices = {row.port: questionary.Choice(title=format_row(row), value=row) for row in rows}
+
+    apply_cpu_update(choices, {1: 50.0, 2: 0.0}, False)
+
+    _check(list(choices) == [3000, 8080], f"expected port order preserved, got: {list(choices)}")
+    _check(choices[3000].value is rows[0], "expected row identity preserved")
+    _check("50.0%" in _title(choices[3000]), f"expected the new value, got: {_title(choices[3000])!r}")
+    _check("0.0%" in _title(choices[8080]), f"expected a zero sample to render, got: {_title(choices[8080])!r}")
+
+
+def test_apply_cpu_update_marks_an_evicted_process_unknown():
+    # a process that died between ticks has no sample; the row must not keep a stale number
+    row = PortRow(port=8080, pids={123}, names={"node"}, cpu=42.0)
+    choice = questionary.Choice(title=format_row(row), value=row)
+
+    apply_cpu_update({8080: choice}, {}, False)
+
+    _check(row.cpu is None, f"expected the CPU to become unknown, got: {row.cpu!r}")
+    _check("?" in _title(choice), f"expected '?' in the title, got: {_title(choice)!r}")
+
+
+def test_select_row_refreshes_cpu_while_open(monkeypatch):
+    monkeypatch.setattr("pkport.main.CPU_REFRESH_INTERVAL", 0.05)
+    rows = [PortRow(port=8080, pids={123}, names={"node"}, users={"agniv"}, cpu=1.0)]
+    renders = []
+    real = InquirerControl._get_choice_tokens
+
+    def spy(self):
+        tokens = real(self)
+        renders.append("".join(text for _, text in tokens))
+        return tokens
+
+    monkeypatch.setattr(InquirerControl, "_get_choice_tokens", spy)
+
+    def refresh_cpu():
+        return {123: 88.8}
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.6)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(rows, refresh_cpu=refresh_cpu)
+
+    _check(
+        any("88.8%" in render for render in renders),
+        f"expected the live CPU value to be rendered, got: {renders[-2:]!r}",
+    )
+
+
 def test_interactive_tui_without_resolvable_pids_does_not_crash(monkeypatch):
     # regression: questionary raises AttributeError when every choice is disabled
     rows = [
         PortRow(port=3000, names=set()),
         PortRow(port=8080, names=set()),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
     lines = []
     monkeypatch.setattr(
         "pkport.main.click.echo", lambda msg="", **kwargs: lines.append(msg)

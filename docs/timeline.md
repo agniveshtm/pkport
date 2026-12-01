@@ -94,3 +94,19 @@
   single source of truth. The frozen exe needed `copy_metadata("pkport")` in `pkport.spec`,
   otherwise it reports `unknown`; `release.yml` now asserts the exe's version matches
   `pyproject.toml` instead of only smoke-testing `--help`.
+- Made the picker's CPU column live (option B from the feasibility study): a `ProcCache`
+  keeps one `psutil.Process` per PID so `cpu_percent()` deltas span the real elapsed
+  interval, and a daemon thread re-samples CPU-only every 2s then calls
+  `app.invalidate()`. Rows are never reordered, so the pointer cannot land on a different
+  process than the one aimed at. Measured 100-300ms per tick for ~30 processes, so 2s
+  rather than the 1s the estimate assumed.
+
+## 2026-11-30
+
+- Addressed the CodeAnt review on PR #35. The live tick and the `p` rescan shared
+  `ProcCache` without synchronization: reproduced wrong readings (a core-saturating process
+  reported 66.5%) though not the dict-mutation crash, and put every cache operation plus
+  both sampling paths under one `RLock`.
+- A denied `cpu_percent()` was evicting the PID as if it had died, and since live ticks only
+  sample cached PIDs that row stayed `?` until a rescan. Denial now keeps the entry and
+  retries on the next tick; only `NoSuchProcess` evicts.

@@ -127,3 +127,28 @@
 - **Why:** protected processes are exactly the ones a user needs to identify, so dropping
   them hides the answer. A single marker keeps the convention learnable, and reserving
   `?` for "unknown" is what lets `0.0%` carry real meaning.
+
+## 2026-11-29 — Live CPU in the picker: background thread, CPU-only refresh, order frozen
+
+- **Decision:** while the picker is open, a daemon thread re-samples CPU every
+  `CPU_REFRESH_INTERVAL` (2s) and calls `app.invalidate()`. The refresh is CPU-only and
+  rewrites titles in place; rows are never added, removed, or re-sorted. A `ProcCache`
+  keeps one `psutil.Process` per PID alive across scans.
+- **Alternatives:** a `--watch` display-only loop (no interaction); a full
+  `prompt_toolkit` Application of our own (sortable columns, sparklines); re-running the
+  full scan each tick; prompt_toolkit's `create_background_task()`.
+- **Why:** reusing the `Process` object is what makes live sampling viable at all —
+  `cpu_percent()` reports the delta since its own previous call, so a reused object
+  measures the real elapsed interval while a fresh one reports `0.0` until re-primed.
+  It also fixes the jitter of a 100ms slice: the displayed number becomes an average
+  over the refresh interval, which is what `top` shows. CPU-only because the static
+  `name`/`username`/`exe` reads are pure waste on a tick. Order frozen because a
+  CPU-sorted list moves rows under the cursor, and `Enter` killing a different process
+  than the one on screen is the worst failure this tool could have.
+  `create_background_task()` was rejected on evidence: its source requires a running
+  loop and its docstring says it is not threadsafe, while `invalidate()` is documented
+  as the thread-safe repaint trigger. 2s rather than 1s because a tick measured
+  100-300ms for ~30 processes on Windows with EDR active (~10-30% of a core), which
+  also supersedes the pessimistic "~0.7s per scan" figure recorded above — a cold scan
+  measures 275-291ms today, and the earlier number was taken under heavier load.
+
