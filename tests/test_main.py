@@ -20,11 +20,13 @@ from pkport.main import (
     EXIT_OK,
     KillResult,
     PortRow,
+    ProcessRow,
     ProcCache,
     _sample_cpu,
     _version,
     apply_cpu_update,
     collect_listening_ports,
+    group_by_process,
     format_header,
     format_row,
     interactive_tui,
@@ -454,20 +456,39 @@ def test_list_plain_header_matches_row_width(monkeypatch):
     _check(len(header) == len(row), f"header and row widths differ: {header!r} vs {row!r}")
 
 
-def _drive_select_row(monkeypatch, keys, rows):
-    """Run the picker headlessly, feeding `keys`; return (result, built choices)."""
+def _drive_select_row(monkeypatch, keys, rows, refresh_rows=None):
+    """Run the picker headlessly, feeding `keys`; return (result, live choices).
+
+    The choices are read from the control after the run, because the `p` and `g`
+    toggles replace the list rather than mutating the titles passed in.
+    """
     captured = {}
     real_select = questionary.select
 
     def spy(message, choices, **kwargs):
-        captured["choices"] = choices
-        return real_select(message, choices=choices, **kwargs)
+        question = real_select(message, choices=choices, **kwargs)
+        captured["ic"] = next(
+            window.content
+            for window in question.application.layout.find_all_windows()
+            if isinstance(window.content, InquirerControl)
+        )
+        return question
 
     monkeypatch.setattr("pkport.main.questionary.select", spy)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(keys)
-        result = select_row(rows, refresh_rows=lambda: rows)
-    return result, captured["choices"]
+        result = select_row(rows, refresh_rows=refresh_rows or (lambda: rows))
+    return result, captured["ic"].choices
+
+
+def _rows_of(choices):
+    """The selectable row choices, with the header and hint separators filtered out."""
+    return [
+        choice
+        for choice in choices
+        if isinstance(choice, questionary.Choice)
+        and not isinstance(choice, questionary.Separator)
+    ]
 
 
 def test_select_row_header_is_first_and_skipped_by_the_pointer(monkeypatch):
@@ -824,7 +845,7 @@ def test_apply_cpu_update_refreshes_titles_in_place():
     row = PortRow(port=8080, pids={123}, names={"node"}, users={"agniv"}, cpu=1.0)
     choice = questionary.Choice(title=format_row(row), value=row)
 
-    apply_cpu_update({8080: choice}, {123: 99.5}, False)
+    apply_cpu_update([choice], {123: 99.5}, False)
 
     _check("99.5%" in _title(choice), f"expected the new CPU in the title, got: {_title(choice)!r}")
     _check(row.cpu == 99.5, f"expected the row to carry the sample, got: {row.cpu!r}")
@@ -836,14 +857,15 @@ def test_apply_cpu_update_never_reorders_or_replaces_rows():
         PortRow(port=3000, pids={1}, names={"a"}, cpu=1.0),
         PortRow(port=8080, pids={2}, names={"b"}, cpu=2.0),
     ]
-    choices = {row.port: questionary.Choice(title=format_row(row), value=row) for row in rows}
+    choices = [questionary.Choice(title=format_row(row), value=row) for row in rows]
 
     apply_cpu_update(choices, {1: 50.0, 2: 0.0}, False)
 
-    _check(list(choices) == [3000, 8080], f"expected port order preserved, got: {list(choices)}")
-    _check(choices[3000].value is rows[0], "expected row identity preserved")
-    _check("50.0%" in _title(choices[3000]), f"expected the new value, got: {_title(choices[3000])!r}")
-    _check("0.0%" in _title(choices[8080]), f"expected a zero sample to render, got: {_title(choices[8080])!r}")
+    values = [choice.value for choice in choices]
+    _check([v.port for v in values if isinstance(v, PortRow)] == [3000, 8080], "expected row order preserved")
+    _check(choices[0].value is rows[0], "expected row identity preserved")
+    _check("50.0%" in _title(choices[0]), f"expected the new value, got: {_title(choices[0])!r}")
+    _check("0.0%" in _title(choices[1]), f"expected a zero sample to render, got: {_title(choices[1])!r}")
 
 
 def test_apply_cpu_update_marks_an_evicted_process_unknown():
@@ -851,7 +873,7 @@ def test_apply_cpu_update_marks_an_evicted_process_unknown():
     row = PortRow(port=8080, pids={123}, names={"node"}, cpu=42.0)
     choice = questionary.Choice(title=format_row(row), value=row)
 
-    apply_cpu_update({8080: choice}, {}, False)
+    apply_cpu_update([choice], {}, False)
 
     _check(row.cpu is None, f"expected the CPU to become unknown, got: {row.cpu!r}")
     _check("?" in _title(choice), f"expected '?' in the title, got: {_title(choice)!r}")
@@ -914,68 +936,110 @@ def test_interactive_tui_without_resolvable_pids_does_not_crash(monkeypatch):
     _check("3000" in output and "8080" in output, f"expected the table, got: {output!r}")
 
 
-def test_select_row_toggle_paths_refresh_by_port():
-    """toggle_paths should map refreshed rows by port, not by position."""
-    from pkport.main import PortRow
-
-    # Initial scan: ports 3000 and 8080
-    initial_rows = [
-        PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"}),
-        PortRow(port=8080, pids={222}, names={"python"}, paths={r"C:\python.exe"}),
+def test_path_toggle_rescans_and_drops_ports_that_vanished(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=8080, pids={222}, names={"python"}),
     ]
-
-    # Refreshed scan: port 3000 gone, port 8080 PID changed, port 5000 added
-    refreshed_rows = [
+    refreshed = [
         PortRow(port=5000, pids={333}, names={"newproc"}, paths={r"C:\new.exe"}),
         PortRow(port=8080, pids={999}, names={"python"}, paths={r"C:\python.exe"}),
     ]
 
-    # Simulate the choices list as select_row builds it
+    _, choices = _drive_select_row(monkeypatch, "pq", rows, refresh_rows=lambda: refreshed)
 
-    class MockChoice:
-        def __init__(self, title, value):
-            self.title = title
-            self.value = value
+    titles = " | ".join(_title(choice) for choice in _rows_of(choices))
+    _check("3000" not in titles, f"expected the vanished port gone, got: {titles!r}")
+    _check("5000" in titles, f"expected the new port present, got: {titles!r}")
+    _check("999" in titles, f"expected the refreshed pid, got: {titles!r}")
+    _check(
+        _title(choices[0]).endswith("PATH"),
+        f"expected PATH in the header, got: {_title(choices[0])!r}",
+    )
 
-    class MockSeparator:
-        pass
 
-    choices = [
-        MockChoice(f"{r.port}", r) for r in initial_rows
-    ] + [MockSeparator()]
+def test_group_by_process_collapses_one_process_holding_many_ports():
+    rows = [
+        PortRow(port=3000, pids={111}, names={"Code.exe"}, users={"agniv"}, cpu=1.0),
+        PortRow(port=3001, pids={111}, names={"Code.exe"}, users={"agniv"}, cpu=2.0),
+        PortRow(port=8080, pids={222}, names={"node"}, users={"agniv"}, cpu=4.0),
+    ]
 
-    # The fixed logic from select_row.toggle_paths
-    current = refreshed_rows
-    refreshed_by_port = {r.port: r for r in current}
+    groups = group_by_process(rows)
 
-    for choice in choices:
-        if not isinstance(choice, MockChoice):
-            continue  # skip separator
-        old_row = choice.value
-        if not isinstance(old_row, PortRow):
-            continue
-        new_row = refreshed_by_port.get(old_row.port)
-        if new_row is not None:
-            choice.title = f"{new_row.port}"
-            choice.value = new_row
+    _check(len(groups) == 2, f"expected 2 groups, got {len(groups)}")
+    _check(groups[0].ports == {3000, 3001}, f"expected both ports together, got: {groups[0].ports!r}")
+    _check(groups[0].pids == {111}, f"expected the shared pid, got: {groups[0].pids!r}")
+    _check(groups[0].cpu == 3.0, f"expected the summed CPU, got: {groups[0].cpu!r}")
+    _check(groups[1].ports == {8080}, f"expected the second process alone, got: {groups[1].ports!r}")
 
-    # Verify: 3000 should be gone (no refreshed row), 8080 should have new PID 999
-    choice_3000 = choices[0]  # port 3000
-    choice_8080 = choices[1]  # port 8080
-    choice_sep = choices[2]   # separator
 
-    if not isinstance(choice_sep, MockSeparator):
-        raise TypeError("expected MockSeparator")
-    if not isinstance(choice_3000, MockChoice):
-        raise TypeError("expected MockChoice")
-    if not isinstance(choice_8080, MockChoice):
-        raise TypeError("expected MockChoice")
+def test_group_by_process_keeps_unresolved_ports():
+    rows = [
+        PortRow(port=3000),  # no pid, no sample
+        PortRow(port=8080, pids={222}, names={"node"}),
+    ]
 
-    # 3000 was removed in refresh -> value should be unchanged (stale but not crashed)
-    _check(choice_3000.value.port == 3000, "removed port retains old row reference")
-    _check(choice_3000.title == "3000", "removed port title unchanged")
+    groups = group_by_process(rows)
 
-    # 8080 PID changed from 222 to 999 -> value should point to refreshed row
-    _check(choice_8080.value.port == 8080, "port 8080 still present")
-    _check(choice_8080.value.pids == {999}, "PID updated to refreshed value")
-    _check(choice_8080.title == "8080", "title reflects refreshed port")
+    _check(len(groups) == 2, f"expected both rows kept, got {len(groups)}")
+    _check(groups[0].pids == set(), "expected the unresolved group to carry no pid")
+    _check(groups[0].ports == {3000}, f"expected its port kept, got: {groups[0].ports!r}")
+    _check(groups[0].cpu is None, f"expected unknown CPU, got: {groups[0].cpu!r}")
+
+
+def test_grouped_view_renders_a_ports_column():
+    row = ProcessRow(pids={111}, ports={3000, 3001}, names={"Code.exe"}, users={"agniv"}, cpu=3.0)
+
+    header = format_header(grouped=True)
+    line = format_row(row)
+
+    _check(header.startswith("PORTS"), f"expected a PORTS header, got: {header!r}")
+    _check("3000, 3001" in line, f"expected both ports in the row, got: {line!r}")
+    _check(len(header) == len(line), f"grouped header and row widths differ: {header!r} vs {line!r}")
+
+
+def test_ports_cell_counts_past_the_cap():
+    row = ProcessRow(pids={111}, ports=set(range(3000, 3007)), names={"node"})
+
+    line = format_row(row)
+
+    _check("+3" in line, f"expected the overflow count, got: {line!r}")
+    _check("3006" not in line, f"expected only the first four ports, got: {line!r}")
+
+
+def test_grouped_kill_message_names_every_port(monkeypatch):
+    row = ProcessRow(pids={111}, ports={3000, 3001}, names={"node"})
+    proc = _FakeProcess(111)
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([proc], []))
+
+    result = kill_row(row)
+
+    _check("ports 3000, 3001" in result.message, f"expected both ports named, got: {result.message!r}")
+    _check(result.killed == [111], f"expected the pid killed, got: {result.killed!r}")
+
+
+def test_resolve_port_finds_a_port_inside_a_grouped_row():
+    group = ProcessRow(pids={111}, ports={3000, 3001}, names={"node"})
+
+    row = resolve_port([group], 3001)
+
+    _check(row is group, f"expected the grouped row, got: {row!r}")
+
+
+def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"Code.exe"}, cpu=1.0),
+        PortRow(port=3001, pids={111}, names={"Code.exe"}, cpu=1.0),
+        PortRow(port=8080, pids={222}, names={"node"}, cpu=2.0),
+    ]
+
+    result, choices = _drive_select_row(monkeypatch, "g\r", rows)
+
+    body = _rows_of(choices)
+    _check(len(body) == 2, f"expected the duplicates to collapse, got {len(body)} rows")
+    _check(_title(choices[0]).startswith("PORTS"), f"expected the grouped header, got: {_title(choices[0])!r}")
+    if not isinstance(result, ProcessRow):
+        raise AssertionError(f"expected a ProcessRow pick, got: {result!r}")
+    _check(result.ports == {3000, 3001}, f"expected both ports on the pick, got: {result.ports!r}")

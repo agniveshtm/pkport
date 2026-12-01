@@ -123,23 +123,47 @@ class PortRow:
     paths: set[str]        # only populated when the PATH column is requested
     users: set[str]
     cpu: float | None      # summed across pids; None when no sample was readable
+
+
+@dataclass
+class ProcessRow:
+    """Every port held by the same set of processes — the grouped view's row."""
+    pids: set[int]
+    ports: set[int]
+    names: set[str]
+    paths: set[str]
+    users: set[str]
+    cpu: float | None
 ```
 
 Sets, not scalars, because one port can be listened on by several PIDs (SO_REUSEPORT,
 IPv4/IPv6 dual binds, forked workers). Rendering joins them with `, `.
 
-## Rendering: one column spec
+`ProcessRow` is a *view* over the same scan, not a second scan: `group_by_process()` pivots
+a `list[PortRow]` into one row per process, so toggling the grouped view costs nothing.
+Rows are grouped by the whole pid **set** rather than a single pid, because a `PortRow`
+carries only the summed CPU of its pids — splitting it per process would have to invent an
+attribution. Ports with no resolvable pid group together and stay unselectable, exactly as
+they were in the flat view.
+
+## Rendering: one column spec per view
 
 `COLUMNS` is a tuple of `(header, width, align)`; `PATH_COLUMN` is appended when paths
-are shown. `format_header()` and `format_row()` both render through `_format_cells()`
-against that same spec, so the header cannot drift from the data. Adding a column takes
-two edits — an entry in `COLUMNS` and a matching value in `_cells()` — and because
-`_format_cells()` zips the cells against the spec, a mismatch truncates the extra column
-silently instead of raising. A width of `0` means "as wide as the content" (used for
-`PATH`, which is always last).
+are shown, and `GROUPED_COLUMNS` swaps the first column for a wider `PORTS` cell when the
+grouped view is on. `format_header()` and `format_row()` both render through
+`_format_cells()` against one of those specs, so a header cannot drift from its rows.
+Adding a column takes two edits — an entry in the spec and a matching value in `_cells()` —
+and because `_format_cells()` zips the cells against the spec, a mismatch truncates the
+extra column silently instead of raising. A width of `0` means "as wide as the content"
+(used for `PATH`, which is always last).
 
-Current order: `PORT`, `PID`, `PROCESS`, `USER`, `CPU` (+ `PATH` behind `p`). `CPU` is
-right-aligned so percentages line up; the rest are left-aligned.
+`format_row()` picks the spec from the row type, so callers never have to say which view
+they are rendering. When a process holds more than `MAX_PORTS_SHOWN` ports the cell shows
+the first four and a `+N` remainder, which keeps every row inside its column instead of
+pushing a long list out of line; the confirmation prompt still names every port.
+
+Current order: `PORT`/`PORTS`, `PID`, `PROCESS`, `USER`, `CPU` (+ `PATH` behind `p`). `CPU`
+is right-aligned so percentages line up; the rest are left-aligned.
 
 ## The interactive picker
 
@@ -153,12 +177,13 @@ right-aligned so percentages line up; the rest are left-aligned.
 - a **trailing `Separator(HINT)`** with the key help.
 - custom `KeyBindings` layered on the app: `q` quits, `a` returns the
   `CUSTOM_PORT_REQUEST` sentinel, `p` toggles the path column (rescans with
-  `collect_paths=True` and rewrites the header plus every row title, then
-  `app.invalidate()`), and `ControlM` picks the pointed-at row without marking the
-  question answered.
+  `collect_paths=True`), `g` switches between the flat and grouped views, and `ControlM`
+  picks the pointed-at row without marking the question answered.
 
-`p` rebuilds titles by mapping refreshed rows **by port**, not by position, so a
-disappearing port cannot shift the wrong data into a row.
+`p` and `g` both go through one `rebuild()`: it re-renders the whole choice list from
+`state["rows"]` and maps the pointer **by port**, not by index, so a port that disappeared
+cannot leave the pointer on a different process (and `p` no longer keeps rows whose port has
+gone). `g` only pivots the rows already in hand, so it never rescans.
 
 ### Live CPU
 

@@ -17,6 +17,8 @@ and `pkport.exe`.
 - `pkport --version` reports the installed version, read from package metadata so
   `pyproject.toml` stays the single source of truth. The standalone `.exe` bundles that
   metadata, so it no longer says `unknown`.
+- A grouped view in the picker: `g` collapses ports held by the same process into one row,
+  listing its ports (up to four, then a count) and summing their CPU.
 
 ### Changed
 
