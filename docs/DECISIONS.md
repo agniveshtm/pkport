@@ -170,3 +170,8 @@
   splitting a shared port per process would have to invent a per-process attribution.
   Rows stay sorted by their lowest port, not by CPU, so the pointer never moves under the
   cursor — the same safety rule the live tick follows.
+
+  Superseded detail: this entry first summed the CPU of a group's rows, which reported a
+  process holding three ports at three times its real load and made the value drop when the
+  live tick recomputed it per pid. A group's rows all describe the same pid set, so they
+  carry the same sample — it is taken, not added.

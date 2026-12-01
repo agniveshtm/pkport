@@ -21,7 +21,7 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 - **Interactive TUI** — pick a port from a searchable/enhanced menu, confirm, and kill it without leaving the terminal.
 - **Plain-text listing** — `pkport -l` prints a clean table of ports, PIDs, process owners, and CPU usage.
 - **Live CPU** — while the picker is open the `CPU` column re-reads every couple of seconds, so a process that starts burning a core shows up without relaunching.
-- **Grouped view** — press `g` to collapse ports held by the same process into one row, with every port listed and their CPU summed, so an editor holding six ports takes one line instead of six.
+- **Grouped view** — press `g` to collapse ports held by the same process into one row, showing that process once instead of once per port, so an editor holding six ports takes one line instead of six.
 - **Kill by port** — `pkport -k <PORT>` (CLI) or press `a` in the TUI to type a custom port and terminate it.
 - **Safe by default** — asks for confirmation before killing, with `-y` to bypass.
 - **Robust error handling** — gracefully handles `AccessDenied` (permission errors) and `NoSuchProcess` (already-gone processes).

@@ -123,3 +123,11 @@
 - Replaced the per-choice title patching that `p` used with one `rebuild()` path shared by
   `p` and `g`, mapping the pointer by port instead of by position. That also fixed `p`
   silently keeping rows whose port had disappeared.
+- Fixed the CodeAnt findings on PR #36, three of them real:
+  the grouped view summed each row's CPU, so a process holding three ports reported three
+  times its load and then dropped when the live tick recomputed it per pid — a group's rows
+  all carry the same sample, so it is taken rather than added;
+  the ports cell used a fixed four-port cap that overflowed the 20-wide column, so the cell
+  is now built against its own width;
+  and `a` resolved a typed port against the rows captured before a `p` rescan, so it now
+  re-scans before resolving.

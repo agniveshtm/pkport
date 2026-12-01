@@ -143,8 +143,10 @@ IPv4/IPv6 dual binds, forked workers). Rendering joins them with `, `.
 a `list[PortRow]` into one row per process, so toggling the grouped view costs nothing.
 Rows are grouped by the whole pid **set** rather than a single pid, because a `PortRow`
 carries only the summed CPU of its pids — splitting it per process would have to invent an
-attribution. Ports with no resolvable pid group together and stay unselectable, exactly as
-they were in the flat view.
+attribution. Every row in a group therefore carries the *same* per-process CPU, so the
+group takes that value rather than adding the rows: summing would report a process holding
+three ports at three times its real load. Ports with no resolvable pid group together and
+stay unselectable, exactly as they were in the flat view.
 
 ## Rendering: one column spec per view
 
@@ -158,9 +160,9 @@ extra column silently instead of raising. A width of `0` means "as wide as the c
 (used for `PATH`, which is always last).
 
 `format_row()` picks the spec from the row type, so callers never have to say which view
-they are rendering. When a process holds more than `MAX_PORTS_SHOWN` ports the cell shows
-the first four and a `+N` remainder, which keeps every row inside its column instead of
-pushing a long list out of line; the confirmation prompt still names every port.
+they are rendering. The ports cell is built against its own column width: it drops ports
+into a `+N` remainder until the cell fits, so a long list can never push the row out of
+line, and the confirmation prompt still names every port.
 
 Current order: `PORT`/`PORTS`, `PID`, `PROCESS`, `USER`, `CPU` (+ `PATH` behind `p`). `CPU`
 is right-aligned so percentages line up; the rest are left-aligned.

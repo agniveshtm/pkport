@@ -71,7 +71,9 @@ def group_by_process(rows: list[PortRow]) -> list[ProcessRow]:
         group.paths.update(row.paths)
         group.users.update(row.users)
         if row.cpu is not None:
-            group.cpu = (group.cpu or 0.0) + row.cpu
+            # every row in a group came from the same pid set, so they all carry the
+            # same total; adding them would multiply it by the number of ports
+            group.cpu = row.cpu if group.cpu is None else max(group.cpu, row.cpu)
     return sorted(groups.values(), key=lambda group: min(group.ports))
 
 
@@ -93,9 +95,6 @@ GROUPED_COLUMNS = (
     ("USER", 20, "<"),
     ("CPU", 7, ">"),
 )
-
-# Beyond this, the ports cell shows a count instead of pushing the row out of line.
-MAX_PORTS_SHOWN = 4
 
 PATH_COLUMN = ("PATH", 0, "<")
 
@@ -422,12 +421,18 @@ def format_header(show_paths: bool = False, grouped: bool = False) -> str:
     )
 
 
-def _ports_cell(row: Row) -> str:
+def _ports_cell(row: Row, width: int) -> str:
+    """List the ports, shortening to a count so the cell never exceeds its column."""
     ports = row_ports(row)
-    if len(ports) <= MAX_PORTS_SHOWN:
-        return ", ".join(map(str, ports))
-    shown = ", ".join(map(str, ports[:MAX_PORTS_SHOWN]))
-    return f"{shown} +{len(ports) - MAX_PORTS_SHOWN}"
+    text = ", ".join(map(str, ports))
+    if len(text) <= width:
+        return text
+    for count in range(len(ports) - 1, 0, -1):
+        head = ", ".join(map(str, ports[:count]))
+        candidate = f"{head} +{len(ports) - count}"
+        if len(candidate) <= width:
+            return candidate
+    return text[: width - 1] + "…"
 
 
 def _cells(row: Row, show_paths: bool) -> list[str]:
@@ -436,7 +441,8 @@ def _cells(row: Row, show_paths: bool) -> list[str]:
     names = ", ".join(sorted(row.names)) or "?"
     name_cell = f"{names} ⚠" if is_system_process(row) else names
     cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
-    cells = [_ports_cell(row), pids, name_cell, users, cpu]
+    ports_width = _columns(show_paths, isinstance(row, ProcessRow))[0][1]
+    cells = [_ports_cell(row, ports_width), pids, name_cell, users, cpu]
     if show_paths:
         cells.append(", ".join(sorted(row.paths)) or "?")
     return cells
@@ -668,6 +674,9 @@ def interactive_tui(subtitle: str) -> None:
                 click.clear()
                 print_banner(subtitle)
                 continue
+            # a `p` rescan inside the picker made the loop's rows stale, so look the
+            # typed port up against a current scan instead of possibly-dead pids
+            rows = collect_listening_ports(cache=cache)
             row = resolve_port(rows, port)
             if row is None:
                 # resolve_port already printed the reason; keep it visible above the next list

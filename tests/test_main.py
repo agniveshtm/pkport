@@ -18,6 +18,7 @@ from pkport.main import (
     EXIT_BLOCKED,
     EXIT_NOTHING,
     EXIT_OK,
+    CUSTOM_PORT_REQUEST,
     KillResult,
     PortRow,
     ProcessRow,
@@ -960,8 +961,8 @@ def test_path_toggle_rescans_and_drops_ports_that_vanished(monkeypatch):
 
 def test_group_by_process_collapses_one_process_holding_many_ports():
     rows = [
-        PortRow(port=3000, pids={111}, names={"Code.exe"}, users={"agniv"}, cpu=1.0),
-        PortRow(port=3001, pids={111}, names={"Code.exe"}, users={"agniv"}, cpu=2.0),
+        PortRow(port=3000, pids={111}, names={"Code.exe"}, users={"agniv"}, cpu=1.5),
+        PortRow(port=3001, pids={111}, names={"Code.exe"}, users={"agniv"}, cpu=1.5),
         PortRow(port=8080, pids={222}, names={"node"}, users={"agniv"}, cpu=4.0),
     ]
 
@@ -970,7 +971,9 @@ def test_group_by_process_collapses_one_process_holding_many_ports():
     _check(len(groups) == 2, f"expected 2 groups, got {len(groups)}")
     _check(groups[0].ports == {3000, 3001}, f"expected both ports together, got: {groups[0].ports!r}")
     _check(groups[0].pids == {111}, f"expected the shared pid, got: {groups[0].pids!r}")
-    _check(groups[0].cpu == 3.0, f"expected the summed CPU, got: {groups[0].cpu!r}")
+    # both rows describe one process, so both carry the same sample -- adding them
+    # would report 1.5% as 3.0% purely because the process holds two ports
+    _check(groups[0].cpu == 1.5, f"expected the per-process CPU, got: {groups[0].cpu!r}")
     _check(groups[1].ports == {8080}, f"expected the second process alone, got: {groups[1].ports!r}")
 
 
@@ -999,13 +1002,32 @@ def test_grouped_view_renders_a_ports_column():
     _check(len(header) == len(line), f"grouped header and row widths differ: {header!r} vs {line!r}")
 
 
-def test_ports_cell_counts_past_the_cap():
-    row = ProcessRow(pids={111}, ports=set(range(3000, 3007)), names={"node"})
+def test_ports_cell_never_exceeds_its_column():
+    # four 4-digit ports would be 22 chars, wider than the 20-char PORTS column
+    for ports in (range(3000, 3004), range(30000, 30010), [8080]):
+        row = ProcessRow(pids={111}, ports=set(ports), names={"node"})
 
-    line = format_row(row)
+        line = format_row(row)
 
-    _check("+3" in line, f"expected the overflow count, got: {line!r}")
-    _check("3006" not in line, f"expected only the first four ports, got: {line!r}")
+        _check(
+            len(line) == len(format_header(grouped=True)),
+            f"row {ports!r} goes out of line: {line!r}",
+        )
+        _check(line[:20].strip() != "", "expected a non-empty ports cell")
+
+    wide = ProcessRow(pids={111}, ports=set(range(3000, 3004)), names={"node"})
+    _check("+1" in format_row(wide), f"expected the overflow count, got: {format_row(wide)!r}")
+
+
+def test_live_tick_keeps_the_per_process_cpu_definition():
+    """The tick recomputes from pid samples; that must not contradict the initial total."""
+    group = ProcessRow(pids={111}, ports={3000, 3001, 3002}, names={"Code.exe"}, cpu=1.5)
+    choice = questionary.Choice(title=format_row(group), value=group)
+
+    apply_cpu_update([choice], {111: 1.5}, False)
+
+    _check(group.cpu == 1.5, f"expected 1.5% to stay 1.5%, got: {group.cpu!r}")
+    _check("1.5%" in _title(choice), f"expected the steady value, got: {_title(choice)!r}")
 
 
 def test_grouped_kill_message_names_every_port(monkeypatch):
@@ -1026,6 +1048,44 @@ def test_resolve_port_finds_a_port_inside_a_grouped_row():
     row = resolve_port([group], 3001)
 
     _check(row is group, f"expected the grouped row, got: {row!r}")
+
+
+def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
+    """`p` rescans inside the picker, so `a` must not resolve against the loop's old rows."""
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = initial + [PortRow(port=9999, pids={222}, names={"newproc"})]
+    scans = {"n": 0}
+
+    def fake_collect(collect_paths=False, cache=None):
+        scans["n"] += 1
+        return initial if scans["n"] == 1 else fresh
+
+    picks = {"n": 0}
+
+    def fake_select(rows, refresh_rows=None, refresh_cpu=None):
+        picks["n"] += 1
+        return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
+
+    captured = {}
+
+    def fake_resolve(rows, port):
+        captured["rows"] = rows
+        return None
+
+    monkeypatch.setattr("pkport.main.collect_listening_ports", fake_collect)
+    monkeypatch.setattr("pkport.main.select_row", fake_select)
+    monkeypatch.setattr("pkport.main.prompt_custom_port", lambda: 9999)
+    monkeypatch.setattr("pkport.main.resolve_port", fake_resolve)
+    monkeypatch.setattr("pkport.main.click.clear", lambda: None)
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: None)
+
+    interactive_tui("test")
+
+    _check("rows" in captured, "expected resolve_port to be called")
+    _check(
+        captured["rows"] is fresh,
+        "expected the typed port to be resolved against a current scan",
+    )
 
 
 def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
