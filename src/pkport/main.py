@@ -1,6 +1,6 @@
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib import metadata
 from time import sleep
@@ -24,10 +24,72 @@ class PortRow:
     cpu: float | None = None  # summed over the row's pids; None when it can't be read
 
 
+@dataclass
+class ProcessRow:
+    """Every port held by the same set of processes — the grouped view's row."""
+
+    pids: set[int] = field(default_factory=set)
+    ports: set[int] = field(default_factory=set)
+    names: set[str] = field(default_factory=set)
+    paths: set[str] = field(default_factory=set)
+    users: set[str] = field(default_factory=set)
+    cpu: float | None = None
+
+
+Row = PortRow | ProcessRow
+
+
+def row_ports(row: Row) -> list[int]:
+    return sorted(row.ports) if isinstance(row, ProcessRow) else [row.port]
+
+
+def ports_label(row: Row) -> str:
+    """'Port 8080' or 'Ports 3000, 3001' — shared by the confirm prompt and messages."""
+    ports = row_ports(row)
+    if len(ports) == 1:
+        return f"Port {ports[0]}"
+    return f"Ports {', '.join(map(str, ports))}"
+
+
+def group_by_process(rows: list[PortRow]) -> list[ProcessRow]:
+    """Collapse port rows into one row per process.
+
+    Grouped by the whole pid *set* rather than a single pid: one port can be held
+    by several processes, and a PortRow carries only their summed CPU, so splitting
+    it per process would have to invent an attribution. Rows with no resolvable pid
+    group together and stay unselectable, exactly as they were.
+    """
+    groups: dict[frozenset[int], ProcessRow] = {}
+    for row in rows:
+        key = frozenset(row.pids)
+        group = groups.get(key)
+        if group is None:
+            group = ProcessRow(pids=set(row.pids))
+            groups[key] = group
+        group.ports.add(row.port)
+        group.names.update(row.names)
+        group.paths.update(row.paths)
+        group.users.update(row.users)
+        if row.cpu is not None:
+            # every row in a group came from the same pid set, so they all carry the
+            # same total; adding them would multiply it by the number of ports
+            group.cpu = row.cpu if group.cpu is None else max(group.cpu, row.cpu)
+    return sorted(groups.values(), key=lambda group: min(group.ports))
+
+
 # (header, width, alignment). A width of 0 means "as wide as the content".
-# The header and every row are rendered from this one spec so they can't drift.
+# The header and every row are rendered from one of these specs so they can't drift.
 COLUMNS = (
     ("PORT", 6, "<"),
+    ("PID", 8, "<"),
+    ("PROCESS", 24, "<"),
+    ("USER", 20, "<"),
+    ("CPU", 7, ">"),
+)
+
+# The grouped view needs a wider first column: one cell lists several ports.
+GROUPED_COLUMNS = (
+    ("PORTS", 20, "<"),
     ("PID", 8, "<"),
     ("PROCESS", 24, "<"),
     ("USER", 20, "<"),
@@ -265,7 +327,7 @@ class KillResult:
         return "green" if self.killed else "yellow"
 
 
-def kill_row(row: PortRow) -> KillResult:
+def kill_row(row: Row) -> KillResult:
     terminated = []
     denied = 0
     refused = 0
@@ -298,22 +360,22 @@ def kill_row(row: PortRow) -> KillResult:
             suffix += f"; {len(alive)} process(es) still running"
         if refused:
             suffix += f"; {refused} system-level process(es) not killed"
-        message = f"Killed PID {', '.join(map(str, killed))} ({names}) on port {row.port}{suffix}"
+        message = f"Killed PID {', '.join(map(str, killed))} ({names}) on {ports_label(row).lower()}{suffix}"
     elif stalled:
-        message = f"Port {row.port}: {stalled} process(es) still running after terminate()"
+        message = f"{ports_label(row)}: {stalled} process(es) still running after terminate()"
     elif refused:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
-        message = f"Port {row.port}: refused to kill {refused} system-level process(es){suffix}"
+        message = f"{ports_label(row)}: refused to kill {refused} system-level process(es){suffix}"
     elif denied:
-        message = f"Port {row.port}: permission denied, {denied} process(es) not killed"
+        message = f"{ports_label(row)}: permission denied, {denied} process(es) not killed"
     else:
-        message = f"Port {row.port}: process already gone"
+        message = f"{ports_label(row)}: process already gone"
     return KillResult(
         message=message, killed=killed, refused=refused, denied=denied, stalled=stalled
     )
 
 
-def is_system_process(row: PortRow) -> bool:
+def is_system_process(row: Row) -> bool:
     """True when the row is held by a kernel/system-level process."""
     if any(_low_pid_is_system(pid) for pid in row.pids):
         return True
@@ -330,21 +392,22 @@ def is_protected_process(proc: psutil.Process) -> bool:
         return True
 
 
-def system_warning(row: PortRow) -> str:
+def system_warning(row: Row) -> str:
     names = ", ".join(sorted(row.names)) or "an unknown system process"
     return (
-        f"⚠️  Port {row.port} is held by a system-level process ({names}). "
+        f"⚠️  {ports_label(row)} is held by a system-level process ({names}). "
         "Killing it may crash or destabilize the operating system."
     )
 
 
-def _columns(show_paths: bool) -> tuple[tuple[str, int, str], ...]:
-    return COLUMNS + (PATH_COLUMN,) if show_paths else COLUMNS
+def _columns(show_paths: bool, grouped: bool = False) -> tuple[tuple[str, int, str], ...]:
+    base = GROUPED_COLUMNS if grouped else COLUMNS
+    return base + (PATH_COLUMN,) if show_paths else base
 
 
-def _format_cells(cells: list[str], show_paths: bool) -> str:
+def _format_cells(cells: list[str], show_paths: bool, grouped: bool = False) -> str:
     padded = []
-    for cell, (_, width, align) in zip(cells, _columns(show_paths)):
+    for cell, (_, width, align) in zip(cells, _columns(show_paths, grouped)):
         if width <= 0:
             padded.append(cell)
         else:
@@ -352,28 +415,45 @@ def _format_cells(cells: list[str], show_paths: bool) -> str:
     return " ".join(padded).rstrip()
 
 
-def format_header(show_paths: bool = False) -> str:
-    return _format_cells([header for header, _, _ in _columns(show_paths)], show_paths)
+def format_header(show_paths: bool = False, grouped: bool = False) -> str:
+    return _format_cells(
+        [header for header, _, _ in _columns(show_paths, grouped)], show_paths, grouped
+    )
 
 
-def _cells(row: PortRow, show_paths: bool) -> list[str]:
+def _ports_cell(row: Row, width: int) -> str:
+    """List the ports, shortening to a count so the cell never exceeds its column."""
+    ports = row_ports(row)
+    text = ", ".join(map(str, ports))
+    if len(text) <= width:
+        return text
+    for count in range(len(ports) - 1, 0, -1):
+        head = ", ".join(map(str, ports[:count]))
+        candidate = f"{head} +{len(ports) - count}"
+        if len(candidate) <= width:
+            return candidate
+    return text[: width - 1] + "…"
+
+
+def _cells(row: Row, show_paths: bool) -> list[str]:
     pids = ", ".join(map(str, sorted(row.pids))) or "-"
     users = ", ".join(sorted(row.users)) or "?"
     names = ", ".join(sorted(row.names)) or "?"
     name_cell = f"{names} ⚠" if is_system_process(row) else names
     cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
-    cells = [str(row.port), pids, name_cell, users, cpu]
+    ports_width = _columns(show_paths, isinstance(row, ProcessRow))[0][1]
+    cells = [_ports_cell(row, ports_width), pids, name_cell, users, cpu]
     if show_paths:
         cells.append(", ".join(sorted(row.paths)) or "?")
     return cells
 
 
-def format_row(row: PortRow, show_paths: bool = False) -> str:
-    return _format_cells(_cells(row, show_paths), show_paths)
+def format_row(row: Row, show_paths: bool = False) -> str:
+    return _format_cells(_cells(row, show_paths), show_paths, isinstance(row, ProcessRow))
 
 
 def apply_cpu_update(
-    choices_by_port: dict[int, questionary.Choice],
+    live: list[questionary.Choice],
     samples: dict[int, float],
     show_paths: bool,
 ) -> None:
@@ -382,35 +462,56 @@ def apply_cpu_update(
     Row identity and order are never touched, so the pointer cannot end up on a
     different process than the one the user aimed at.
     """
-    for choice in choices_by_port.values():
+    for choice in live:
         row = choice.value
-        if not isinstance(row, PortRow):
+        if not isinstance(row, (PortRow, ProcessRow)):
             continue
         known = [samples[pid] for pid in row.pids if pid in samples]
         row.cpu = sum(known) if known else None
         choice.title = format_row(row, show_paths)
 
 
+def _selectable_index(choices: list, prefer: set[int]) -> int:
+    """Index of the row to point at: the one holding a preferred port, else the first."""
+    fallback = 0
+    for index, choice in enumerate(choices):
+        if not isinstance(choice, questionary.Choice) or isinstance(choice, questionary.Separator):
+            continue  # header and hint
+        if choice.disabled:
+            continue
+        if not fallback:
+            fallback = index
+        row = choice.value
+        if prefer and isinstance(row, (PortRow, ProcessRow)) and prefer & set(row_ports(row)):
+            return index
+    return fallback
+
+
 def select_row(
     rows: list[PortRow],
     refresh_rows: Callable[[], list[PortRow]] | None = None,
     refresh_cpu: Callable[[], dict[int, float]] | None = None,
-) -> PortRow | CustomPortRequest | None:
-    state = {"show_paths": False}
-    header = questionary.Separator(format_header(state["show_paths"]))
+) -> Row | CustomPortRequest | None:
+    state: dict = {"show_paths": False, "grouped": False, "rows": list(rows)}
+    header = questionary.Separator(format_header(state["show_paths"], state["grouped"]))
     hint = questionary.Separator(HINT)
-    live: dict[int, questionary.Choice] = {}
+    live: list[questionary.Choice] = []
+
+    def view() -> list[Row]:
+        visible: list[Row] = []
+        visible.extend(group_by_process(state["rows"]) if state["grouped"] else state["rows"])
+        return visible
 
     def build_choices() -> list[questionary.Choice]:
         # annotated, otherwise the Separator seed infers list[Separator] and the rows
         # below fail to append -- Separator is a Choice subclass, not the other way round
         choices: list[questionary.Choice] = [header]
         live.clear()
-        for row in rows:
+        for row in view():
             label = format_row(row, state["show_paths"])
             if row.pids:
                 choice = questionary.Choice(title=label, value=row)
-                live[row.port] = choice
+                live.append(choice)
             else:
                 choice = questionary.Choice(title=label, disabled="cannot resolve pid")
             choices.append(choice)
@@ -435,7 +536,8 @@ def select_row(
             # a daemon thread because prompt_toolkit's background tasks need the event
             # loop, which questionary owns; invalidate() is safe to call from a thread
             while not stop.wait(CPU_REFRESH_INTERVAL):
-                apply_cpu_update(live, refresh_cpu(), state["show_paths"])
+                # a copy, so a rebuild on the UI thread cannot mutate the list mid-walk
+                apply_cpu_update(list(live), refresh_cpu(), state["show_paths"])
                 app.invalidate()
 
         threading.Thread(target=tick, name="pkport-cpu-tick", daemon=True).start()
@@ -450,6 +552,19 @@ def select_row(
             None,
         )
 
+    def rebuild(event) -> None:
+        """Re-render the list in place, keeping the pointer on the same port if it survives."""
+        ic = inquirer_control(event)
+        if ic is None:
+            return
+        header.title = format_header(state["show_paths"], state["grouped"])
+        pointed = ic.get_pointed_at().value if ic.choices else None
+        keep = set(row_ports(pointed)) if isinstance(pointed, (PortRow, ProcessRow)) else set()
+        choices = build_choices()
+        ic.choices[:] = choices
+        ic.pointed_at = _selectable_index(choices, keep)
+        event.app.invalidate()
+
     @bindings.add("q", eager=True)
     def cancel_selection(event):
         event.app.exit(result=None)
@@ -458,28 +573,18 @@ def select_row(
     def custom_port(event):
         event.app.exit(result=CUSTOM_PORT_REQUEST)
 
+    @bindings.add("g", eager=True)
+    def toggle_grouped(event):
+        state["grouped"] = not state["grouped"]
+        rebuild(event)
+
     @bindings.add("p", eager=True)
     def toggle_paths(event):
         state["show_paths"] = not state["show_paths"]
-        ic = inquirer_control(event)
-        if ic is None:
-            return
-        header.title = format_header(state["show_paths"])
         # scan with paths only when the column is about to be shown
-        current = refresh_rows() if state["show_paths"] and refresh_rows is not None else rows
-        # map refreshed rows by port for stable lookup
-        refreshed_by_port = {r.port: r for r in current}
-        for choice in ic.choices:
-            if not isinstance(choice, questionary.Choice):
-                continue  # skip separators
-            old_row = choice.value
-            if not isinstance(old_row, PortRow):
-                continue
-            new_row = refreshed_by_port.get(old_row.port)
-            if new_row is not None:
-                choice.title = format_row(new_row, state["show_paths"])
-                choice.value = new_row
-        event.app.invalidate()
+        if state["show_paths"] and refresh_rows is not None:
+            state["rows"] = refresh_rows()
+        rebuild(event)
 
     @bindings.add(Keys.ControlM, eager=True)
     def pick_row(event):
@@ -494,10 +599,10 @@ def select_row(
         stop.set()
 
 
-def confirm_kill(row: PortRow) -> bool | None:
+def confirm_kill(row: Row) -> bool | None:
     pids = ", ".join(map(str, sorted(row.pids)))
     return questionary.confirm(
-        f"Kill port {row.port} (PID {pids})?",
+        f"Kill {ports_label(row).lower()} (PID {pids})?",
         default=False,
         style=STYLE,
     ).ask(kbi_msg="")
@@ -513,9 +618,9 @@ def confirm_exit_to_interactive() -> None:
     ).ask(kbi_msg="")
 
 
-def resolve_port(rows: list[PortRow], port: int) -> PortRow | None:
+def resolve_port(rows: Sequence[Row], port: int) -> Row | None:
     """Look up `port` in `rows`; print a warning and return None if it can't be killed."""
-    row = next((r for r in rows if r.port == port), None)
+    row = next((r for r in rows if port in row_ports(r)), None)
     if row is None:
         click.echo(click.style(f"Port {port}: no TCP process is listening on it", fg="yellow"))
         return None
@@ -569,6 +674,9 @@ def interactive_tui(subtitle: str) -> None:
                 click.clear()
                 print_banner(subtitle)
                 continue
+            # a `p` rescan inside the picker made the loop's rows stale, so look the
+            # typed port up against a current scan instead of possibly-dead pids
+            rows = collect_listening_ports(cache=cache)
             row = resolve_port(rows, port)
             if row is None:
                 # resolve_port already printed the reason; keep it visible above the next list

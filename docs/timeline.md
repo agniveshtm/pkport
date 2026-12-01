@@ -110,3 +110,24 @@
 - A denied `cpu_percent()` was evicting the PID as if it had died, and since live ticks only
   sample cached PIDs that row stayed `?` until a rescan. Denial now keeps the entry and
   retries on the next tick; only `NoSuchProcess` evicts.
+
+## 2026-12-01
+
+- Implemented #20: a `ProcessRow` type and a `group_by_process()` pivot, so the picker can
+  render one row per process with `g`. A real 5-row list collapsed to 3 in testing, with CPU
+  summed across a process's ports. Grouping is a view over the same scan, so `g` costs no
+  rescan, and the flat view stays the default because people also think in ports.
+- Grouped by the whole pid *set*, not a single pid: one port can be held by several
+  processes and a `PortRow` only carries their summed CPU, so splitting would invent an
+  attribution. Rows with no resolvable pid group together and stay unselectable.
+- Replaced the per-choice title patching that `p` used with one `rebuild()` path shared by
+  `p` and `g`, mapping the pointer by port instead of by position. That also fixed `p`
+  silently keeping rows whose port had disappeared.
+- Fixed the CodeAnt findings on PR #36, three of them real:
+  the grouped view summed each row's CPU, so a process holding three ports reported three
+  times its load and then dropped when the live tick recomputed it per pid — a group's rows
+  all carry the same sample, so it is taken rather than added;
+  the ports cell used a fixed four-port cap that overflowed the 20-wide column, so the cell
+  is now built against its own width;
+  and `a` resolved a typed port against the rows captured before a `p` rescan, so it now
+  re-scans before resolving.

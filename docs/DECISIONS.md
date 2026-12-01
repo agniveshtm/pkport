@@ -152,3 +152,26 @@
   also supersedes the pessimistic "~0.7s per scan" figure recorded above — a cold scan
   measures 275-291ms today, and the earlier number was taken under heavier load.
 
+## 2026-12-01 — Grouped view pivots the rows instead of rescanning, and groups by pid set
+
+- **Decision:** add `ProcessRow` plus a pure `group_by_process(rows)` pivot, rendered by
+  the same `_cells()`/`_format_cells()` machinery from a `GROUPED_COLUMNS` variant, toggled
+  with `g` in the picker. The flat port-sorted view stays the default and the plain table
+  is untouched.
+- **Alternatives:** key `collect_listening_ports()` by pid so grouping happens during the
+  scan; replace the flat view outright; sort grouped rows by CPU; group by a single pid.
+- **Why:** a pivot keeps one scan as the source of truth, so `g` is instant and cannot
+  disagree with the rows the user was already looking at — and `kill_row()`, the guardrail,
+  and the CPU tick all work unchanged because both row types expose the same `pids`/`names`/
+  `cpu` shape. A pid-keyed scan would have meant rewriting collection, the CPU cache, and
+  every message for no additional capability. The flat view is kept because people ask
+  "who has 3000?" as often as "what is this process doing?". Grouping by the whole pid set
+  rather than one pid is forced by the data: `PortRow.cpu` is a sum over its pids, so
+  splitting a shared port per process would have to invent a per-process attribution.
+  Rows stay sorted by their lowest port, not by CPU, so the pointer never moves under the
+  cursor — the same safety rule the live tick follows.
+
+  Superseded detail: this entry first summed the CPU of a group's rows, which reported a
+  process holding three ports at three times its real load and made the value drop when the
+  live tick recomputed it per pid. A group's rows all describe the same pid set, so they
+  carry the same sample — it is taken, not added.
