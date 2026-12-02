@@ -131,3 +131,7 @@
   is now built against its own width;
   and `a` resolved a typed port against the rows captured before a `p` rescan, so it now
   re-scans before resolving.
+- Implemented #21: `space` marks rows and `Enter` kills the marked set after one confirmation.
+  Selection is a set of ports rather than rows (rows are unhashable and change identity each
+  scan), rendered through a fixed gutter; `g` clears it because regrouping changes what a row
+  covers, and a batch touching a system-level row is refused whole rather than partly killed.

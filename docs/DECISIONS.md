@@ -175,3 +175,24 @@
   process holding three ports at three times its real load and made the value drop when the
   live tick recomputed it per pid. A group's rows all describe the same pid set, so they
   carry the same sample — it is taken, not added.
+
+## 2026-12-01 — Multi-select tracks ports, and switching grouping clears the marks
+
+- **Decision:** `space` marks rows and `Enter` returns `list[Row]` (the marked set, or the
+  pointed row when nothing is marked). Selection is a `set[int]` of ports, rendered through a
+  fixed four-character gutter. `g` clears the selection. A batch containing any system-level
+  row is refused entirely.
+- **Alternatives:** a `set` of row objects or of list indices; questionary's `checkbox`
+  prompt; selecting only in the flat view; killing the safe subset of a mixed batch.
+- **Why:** rows are unhashable dataclasses and their identity changes on every scan, whereas a
+  port is stable — so a port-keyed set survives the `p` rescan and any re-render without
+  remapping. It also reuses `row_ports()`, the same accessor the renderer and the kill path
+  already need, instead of introducing a second notion of row identity. `checkbox` was
+  rejected because it has different navigation and cannot show the per-row "cannot resolve
+  pid" reason the picker relies on. `g` clears the marks because regrouping changes what a
+  row covers: one flat row is a port, one grouped row is several, so keeping the marks would
+  silently change what a later `Enter` kills. A mixed batch is refused whole for the same
+  reason the guardrail exists — a partial kill the user did not ask for is worse than a
+  refusal they can act on. Enter returning a list rather than a union keeps one contract at
+  the call site; a one-element list reuses the single-row wording so the common path reads
+  unchanged.

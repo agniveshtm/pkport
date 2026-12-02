@@ -187,6 +187,24 @@ is right-aligned so percentages line up; the rest are left-aligned.
 cannot leave the pointer on a different process (and `p` no longer keeps rows whose port has
 gone). `g` only pivots the rows already in hand, so it never rescans.
 
+### Multi-select
+
+`space` marks the pointed row and `Enter` returns the marked set, or the pointed row alone
+when nothing is marked — so single kills behave exactly as before. Each row's title starts
+with a fixed four-character gutter (`[x] ` or blanks) and the header carries the blank one,
+which is what keeps the columns aligned.
+
+Selection is tracked as a set of **ports**, not rows or row indices. Rows are unhashable and
+their identity changes on every scan, while a port is stable and survives both a rescan (`p`)
+and a re-render. It also survives regrouping, which is why `g` deliberately clears it:
+one flat row covers a single port but one grouped row covers several, so a mark would stop
+meaning "this row" the moment the view changed.
+
+A batch that contains a system-level row is refused **whole** rather than killed in part —
+`kill_rows()` never runs on a subset the user did not choose. `kill_rows()` otherwise merges
+the per-row `KillResult`s into one message, and a single-row batch reuses that row's own
+wording so nothing reads differently for the common case.
+
 ### Live CPU
 
 While the picker is open, a daemon thread re-samples CPU every

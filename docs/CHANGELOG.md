@@ -17,6 +17,8 @@ and `pkport.exe`.
 - `pkport --version` reports the installed version, read from package metadata so
   `pyproject.toml` stays the single source of truth. The standalone `.exe` bundles that
   metadata, so it no longer says `unknown`.
+- Multi-select in the picker: `space` marks rows and `Enter` kills the whole marked set after a
+  single confirmation, so clearing five servers is one pass instead of five.
 - A grouped view in the picker: `g` collapses ports held by the same process into one row,
   listing its ports (shortened to a count when they do not fit the column) and showing the
   process's CPU once rather than once per port.
