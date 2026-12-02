@@ -181,7 +181,8 @@
 - **Decision:** `space` marks rows and `Enter` returns `list[Row]` (the marked set, or the
   pointed row when nothing is marked). Selection is a `set[int]` of ports, rendered through a
   fixed four-character gutter. `g` clears the selection. A batch containing any system-level
-  row is refused entirely.
+  row is refused entirely, and `kill_rows()` preflights every row's live identity before
+  terminating any of them.
 - **Alternatives:** a `set` of row objects or of list indices; questionary's `checkbox`
   prompt; selecting only in the flat view; killing the safe subset of a mixed batch.
 - **Why:** rows are unhashable dataclasses and their identity changes on every scan, whereas a
@@ -196,3 +197,9 @@
   refusal they can act on. Enter returning a list rather than a union keeps one contract at
   the call site; a one-element list reuses the single-row wording so the common path reads
   unchanged.
+
+  Superseded detail: the refusal was first enforced only on the scan-time names the UI had
+  rendered. Because rows are killed sequentially with a wait between them, a row whose pid
+  had been recycled into a system process was still caught — but only after the earlier rows
+  were already dead, which is the partial kill the refusal exists to prevent. `kill_rows()`
+  now checks each row's live identity first, so the batch either goes through or does not.

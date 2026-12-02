@@ -1189,6 +1189,77 @@ def test_kill_rows_reports_the_whole_batch(monkeypatch):
     _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
 
 
+def test_kill_rows_refuses_the_whole_batch_when_one_row_is_protected(monkeypatch):
+    """All-or-nothing: nothing dies if any row turns out to be protected."""
+    terminated = []
+
+    class Proc:
+        def __init__(self, pid, name):
+            self.pid, self._name = pid, name
+
+        def name(self):
+            return self._name
+
+        def terminate(self):
+            terminated.append(self.pid)
+
+    procs = {111: Proc(111, "node"), 222: Proc(222, "svchost.exe")}
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: procs[pid])
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: (list(ps), []))
+
+    result = kill_rows(
+        [
+            PortRow(port=3000, pids={111}, names={"node"}),
+            PortRow(port=8080, pids={222}, names={"node"}),  # recycled / now protected
+        ]
+    )
+
+    _check(terminated == [], f"expected nothing terminated, got: {terminated!r}")
+    _check(result.killed == [], f"expected no kills, got: {result.killed!r}")
+    _check("nothing killed" in result.message, f"expected a refusal, got: {result.message!r}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_rows_treats_an_unreadable_process_as_blocked(monkeypatch):
+    def factory(pid):
+        if pid == 222:
+            raise psutil.AccessDenied(pid=pid)
+        return _FakeProcess(pid)
+
+    monkeypatch.setattr("pkport.main.psutil.Process", factory)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: (list(ps), []))
+
+    result = kill_rows(
+        [
+            PortRow(port=3000, pids={111}, names={"node"}),
+            PortRow(port=8080, pids={222}, names={"node"}),
+        ]
+    )
+
+    _check(result.killed == [], f"expected no kills, got: {result.killed!r}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_rows_ignores_a_process_that_already_died(monkeypatch):
+    """Gone is not blocked: the rest of the batch should still be killed."""
+    def factory(pid):
+        if pid == 222:
+            raise psutil.NoSuchProcess(pid=pid)
+        return _FakeProcess(pid)
+
+    monkeypatch.setattr("pkport.main.psutil.Process", factory)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: (list(ps), []))
+
+    result = kill_rows(
+        [
+            PortRow(port=3000, pids={111}, names={"node"}),
+            PortRow(port=8080, pids={222}, names={"node"}),
+        ]
+    )
+
+    _check(result.killed == [111], f"expected 111 killed, got: {result.killed!r}")
+
+
 def test_kill_rows_passes_a_single_row_result_through(monkeypatch):
     row = PortRow(port=8080, pids={111}, names={"node"})
     proc = _FakeProcess(111)

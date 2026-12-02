@@ -200,10 +200,16 @@ and a re-render. It also survives regrouping, which is why `g` deliberately clea
 one flat row covers a single port but one grouped row covers several, so a mark would stop
 meaning "this row" the moment the view changed.
 
-A batch that contains a system-level row is refused **whole** rather than killed in part —
-`kill_rows()` never runs on a subset the user did not choose. `kill_rows()` otherwise merges
-the per-row `KillResult`s into one message, and a single-row batch reuses that row's own
-wording so nothing reads differently for the common case.
+A batch that contains a system-level row is refused **whole** rather than killed in part.
+That promise needs two checks, not one: `interactive_tui()` refuses on the scan-time names it
+rendered, and `kill_rows()` preflights every row's *live* identity before terminating
+anything. Without the preflight a row whose pid was recycled, or which stopped reporting a
+name, would be caught by `kill_row()`'s own revalidation only after the earlier rows were
+already dead — a partial kill caused by a check that was supposed to prevent exactly that.
+An already-dead process is not a block (there is nothing to kill); an unreadable one is.
+
+`kill_rows()` otherwise merges the per-row `KillResult`s into one message, and a single-row
+batch reuses that row's own wording so nothing reads differently for the common case.
 
 ### Live CPU
 

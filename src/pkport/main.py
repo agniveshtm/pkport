@@ -642,8 +642,41 @@ def select_row(
         stop.set()
 
 
+def _blocked_rows(rows: Sequence[Row]) -> list[Row]:
+    """Rows whose *live* identity is protected or cannot be verified.
+
+    A batch is all-or-nothing: `kill_row()` revalidates too, but it does so after
+    earlier rows are already dead, so a batch must be cleared before anything dies.
+    """
+    blocked: list[Row] = []
+    for row in rows:
+        for pid in row.pids:
+            try:
+                proc = psutil.Process(pid)
+            except psutil.NoSuchProcess:
+                continue  # already gone: nothing to kill, not a refusal
+            except psutil.AccessDenied:
+                blocked.append(row)
+                break
+            if is_protected_process(proc):
+                blocked.append(row)
+                break
+    return blocked
+
+
 def kill_rows(rows: Sequence[Row]) -> KillResult:
     """Kill several rows in one pass and report them together."""
+    port_text = ", ".join(map(str, sorted({port for row in rows for port in row_ports(row)})))
+    blocked = _blocked_rows(rows)
+    if blocked:
+        subject = ports_label(rows[0]) if len(rows) == 1 else f"Ports {port_text}"
+        return KillResult(
+            message=(
+                f"{subject}: nothing killed — a protected or unverifiable process "
+                f"is among the {len(rows)} selected row(s)"
+            ),
+            refused=len(blocked),
+        )
     results = [kill_row(row) for row in rows]
     if len(results) == 1:
         return results[0]
@@ -651,8 +684,6 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
     refused = sum(result.refused for result in results)
     denied = sum(result.denied for result in results)
     stalled = sum(result.stalled for result in results)
-    ports = sorted({port for row in rows for port in row_ports(row)})
-    port_text = ", ".join(map(str, ports))
 
     if killed:
         message = f"Killed {len(killed)} process(es) on ports {port_text}"
