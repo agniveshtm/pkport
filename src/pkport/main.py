@@ -98,6 +98,11 @@ GROUPED_COLUMNS = (
 
 PATH_COLUMN = ("PATH", 0, "<")
 
+# Gutter for multi-select. Both marks are the same width so the header, which carries
+# the blank one, stays aligned with the rows.
+SELECTED_MARK = "[x] "
+UNSELECTED_MARK = "    "
+
 # cpu_percent() reports 0.0 on its first call for a process, so the value needs a
 # priming call followed by this wait before the second, meaningful reading.
 CPU_SAMPLE_INTERVAL = 0.1
@@ -455,12 +460,13 @@ def format_row(row: Row, show_paths: bool = False) -> str:
 def apply_cpu_update(
     live: list[questionary.Choice],
     samples: dict[int, float],
-    show_paths: bool,
+    render: Callable[[Row], str],
 ) -> None:
     """Refresh only the CPU column of the rows already on screen.
 
     Row identity and order are never touched, so the pointer cannot end up on a
-    different process than the one the user aimed at.
+    different process than the one the user aimed at. `render` is the picker's own
+    label function, so a repaint keeps the selection gutter.
     """
     for choice in live:
         row = choice.value
@@ -468,7 +474,7 @@ def apply_cpu_update(
             continue
         known = [samples[pid] for pid in row.pids if pid in samples]
         row.cpu = sum(known) if known else None
-        choice.title = format_row(row, show_paths)
+        choice.title = render(row)
 
 
 def _selectable_index(choices: list, prefer: set[int]) -> int:
@@ -491,9 +497,14 @@ def select_row(
     rows: list[PortRow],
     refresh_rows: Callable[[], list[PortRow]] | None = None,
     refresh_cpu: Callable[[], dict[int, float]] | None = None,
-) -> Row | CustomPortRequest | None:
-    state: dict = {"show_paths": False, "grouped": False, "rows": list(rows)}
-    header = questionary.Separator(format_header(state["show_paths"], state["grouped"]))
+) -> list[Row] | CustomPortRequest | None:
+    state: dict = {
+        "show_paths": False,
+        "grouped": False,
+        "rows": list(rows),
+        "selected": set(),  # ports, so a mark survives a rescan and a column toggle
+    }
+    header = questionary.Separator(UNSELECTED_MARK + format_header(False, False))
     hint = questionary.Separator(HINT)
     live: list[questionary.Choice] = []
 
@@ -502,13 +513,20 @@ def select_row(
         visible.extend(group_by_process(state["rows"]) if state["grouped"] else state["rows"])
         return visible
 
+    def is_marked(row: Row) -> bool:
+        return set(row_ports(row)) <= state["selected"]
+
+    def label_for(row: Row) -> str:
+        gutter = SELECTED_MARK if is_marked(row) else UNSELECTED_MARK
+        return gutter + format_row(row, state["show_paths"])
+
     def build_choices() -> list[questionary.Choice]:
         # annotated, otherwise the Separator seed infers list[Separator] and the rows
         # below fail to append -- Separator is a Choice subclass, not the other way round
         choices: list[questionary.Choice] = [header]
         live.clear()
         for row in view():
-            label = format_row(row, state["show_paths"])
+            label = label_for(row)
             if row.pids:
                 choice = questionary.Choice(title=label, value=row)
                 live.append(choice)
@@ -537,7 +555,7 @@ def select_row(
             # loop, which questionary owns; invalidate() is safe to call from a thread
             while not stop.wait(CPU_REFRESH_INTERVAL):
                 # a copy, so a rebuild on the UI thread cannot mutate the list mid-walk
-                apply_cpu_update(list(live), refresh_cpu(), state["show_paths"])
+                apply_cpu_update(list(live), refresh_cpu(), label_for)
                 app.invalidate()
 
         threading.Thread(target=tick, name="pkport-cpu-tick", daemon=True).start()
@@ -557,7 +575,7 @@ def select_row(
         ic = inquirer_control(event)
         if ic is None:
             return
-        header.title = format_header(state["show_paths"], state["grouped"])
+        header.title = UNSELECTED_MARK + format_header(state["show_paths"], state["grouped"])
         pointed = ic.get_pointed_at().value if ic.choices else None
         keep = set(row_ports(pointed)) if isinstance(pointed, (PortRow, ProcessRow)) else set()
         choices = build_choices()
@@ -573,9 +591,25 @@ def select_row(
     def custom_port(event):
         event.app.exit(result=CUSTOM_PORT_REQUEST)
 
+    @bindings.add(" ", eager=True)
+    def toggle_marked(event):
+        ic = inquirer_control(event)
+        row = ic.get_pointed_at().value if ic is not None else None
+        if not isinstance(row, (PortRow, ProcessRow)):
+            return
+        ports = set(row_ports(row))
+        if ports <= state["selected"]:
+            state["selected"] -= ports
+        else:
+            state["selected"] |= ports
+        rebuild(event)
+
     @bindings.add("g", eager=True)
     def toggle_grouped(event):
         state["grouped"] = not state["grouped"]
+        # regrouping changes what a single row covers, so a port-level mark would no
+        # longer mean "this row"; drop it rather than guess
+        state["selected"].clear()
         rebuild(event)
 
     @bindings.add("p", eager=True)
@@ -589,9 +623,18 @@ def select_row(
     @bindings.add(Keys.ControlM, eager=True)
     def pick_row(event):
         ic = inquirer_control(event)
+        if ic is None:
+            event.app.exit(result=None)
+            return
+        marked = [row for row in view() if row.pids and is_marked(row)]
+        if marked:
+            picked = marked
+        else:
+            pointed = ic.get_pointed_at().value
+            picked = [pointed] if isinstance(pointed, (PortRow, ProcessRow)) else []
         # exit without marking the question answered, so the picked
         # row's text is not appended to the "? Select a port to kill" line
-        event.app.exit(result=ic.get_pointed_at().value if ic else None)
+        event.app.exit(result=picked)
 
     try:
         return question.ask(kbi_msg="")
@@ -599,13 +642,78 @@ def select_row(
         stop.set()
 
 
-def confirm_kill(row: Row) -> bool | None:
-    pids = ", ".join(map(str, sorted(row.pids)))
-    return questionary.confirm(
-        f"Kill {ports_label(row).lower()} (PID {pids})?",
-        default=False,
-        style=STYLE,
-    ).ask(kbi_msg="")
+def _blocked_rows(rows: Sequence[Row]) -> list[Row]:
+    """Rows whose *live* identity is protected or cannot be verified.
+
+    A batch is all-or-nothing: `kill_row()` revalidates too, but it does so after
+    earlier rows are already dead, so a batch must be cleared before anything dies.
+    """
+    blocked: list[Row] = []
+    for row in rows:
+        for pid in row.pids:
+            try:
+                proc = psutil.Process(pid)
+            except psutil.NoSuchProcess:
+                continue  # already gone: nothing to kill, not a refusal
+            except psutil.AccessDenied:
+                blocked.append(row)
+                break
+            if is_protected_process(proc):
+                blocked.append(row)
+                break
+    return blocked
+
+
+def kill_rows(rows: Sequence[Row]) -> KillResult:
+    """Kill several rows in one pass and report them together."""
+    port_text = ", ".join(map(str, sorted({port for row in rows for port in row_ports(row)})))
+    blocked = _blocked_rows(rows)
+    if blocked:
+        subject = ports_label(rows[0]) if len(rows) == 1 else f"Ports {port_text}"
+        return KillResult(
+            message=(
+                f"{subject}: nothing killed — a protected or unverifiable process "
+                f"is among the {len(rows)} selected row(s)"
+            ),
+            refused=len(blocked),
+        )
+    results = [kill_row(row) for row in rows]
+    if len(results) == 1:
+        return results[0]
+    killed = [pid for result in results for pid in result.killed]
+    refused = sum(result.refused for result in results)
+    denied = sum(result.denied for result in results)
+    stalled = sum(result.stalled for result in results)
+
+    if killed:
+        message = f"Killed {len(killed)} process(es) on ports {port_text}"
+    else:
+        message = f"Ports {port_text}: nothing killed"
+    extras = []
+    if refused:
+        extras.append(f"{refused} system-level process(es) not killed")
+    if denied:
+        extras.append(f"{denied} process(es) need elevated permissions")
+    if stalled:
+        extras.append(f"{stalled} process(es) still running")
+    if extras:
+        message += "; " + "; ".join(extras)
+    return KillResult(
+        message=message, killed=killed, refused=refused, denied=denied, stalled=stalled
+    )
+
+
+def confirm_kill(rows: Sequence[Row]) -> bool | None:
+    ports = sorted({port for row in rows for port in row_ports(row)})
+    pids = sorted({pid for row in rows for pid in row.pids})
+    if len(rows) == 1:
+        prompt = f"Kill {ports_label(rows[0]).lower()} (PID {', '.join(map(str, pids))})?"
+    else:
+        prompt = (
+            f"Kill {len(rows)} selected rows on ports "
+            f"{', '.join(map(str, ports))} (PIDs {', '.join(map(str, pids))})?"
+        )
+    return questionary.confirm(prompt, default=False, style=STYLE).ask(kbi_msg="")
 
 
 def confirm_exit_to_interactive() -> None:
@@ -681,23 +789,27 @@ def interactive_tui(subtitle: str) -> None:
             if row is None:
                 # resolve_port already printed the reason; keep it visible above the next list
                 continue
+            picked_rows = [row]
         else:
-            row = picked
+            picked_rows = picked
         # fresh screen for the kill stage: banner, warning (if any), then the confirm prompt
         click.clear()
         print_banner(subtitle)
-        if is_system_process(row):
-            click.echo(click.style(system_warning(row), fg="yellow"))
+        protected = [row for row in picked_rows if is_system_process(row)]
+        if protected:
+            # refuse the whole batch: a partial kill here would be a surprise
+            for row in protected:
+                click.echo(click.style(system_warning(row), fg="yellow"))
             confirm_exit_to_interactive()
             # the exit prompt shouldn't linger above the next list
             click.clear()
             print_banner(subtitle)
             continue
-        confirmed = confirm_kill(row)
+        confirmed = confirm_kill(picked_rows)
         if confirmed is None:
             print_cancelled()
             return
-        result = kill_row(row) if confirmed else None
+        result = kill_rows(picked_rows) if confirmed else None
         # refresh the screen so the confirm/warning lines don't linger above the next list
         click.clear()
         print_banner(subtitle)
@@ -735,7 +847,7 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             click.echo(click.style(f"Port {port}: confirmation needs a terminal; use -y to bypass", fg="yellow"))
             return EXIT_BLOCKED
-        if confirm_kill(row) is not True:
+        if confirm_kill([row]) is not True:
             print_cancelled()
             return EXIT_BLOCKED
     result = kill_row(row)

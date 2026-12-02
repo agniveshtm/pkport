@@ -33,7 +33,9 @@ from pkport.main import (
     interactive_tui,
     is_system_process,
     kill_row,
+    kill_rows,
     list_plain,
+    row_ports,
     main,
     resolve_port,
     select_row,
@@ -482,6 +484,13 @@ def _drive_select_row(monkeypatch, keys, rows, refresh_rows=None):
     return result, captured["ic"].choices
 
 
+def _picked(result):
+    """Narrow select_row's result to the rows it picked."""
+    if not isinstance(result, list):
+        raise AssertionError(f"expected picked rows, got: {result!r}")
+    return result
+
+
 def _rows_of(choices):
     """The selectable row choices, with the header and hint separators filtered out."""
     return [
@@ -505,7 +514,7 @@ def test_select_row_header_is_first_and_skipped_by_the_pointer(monkeypatch):
     for label in ("PORT", "PID", "USER", "PROCESS", "CPU"):
         _check(label in header, f"expected {label} in the TUI header, got: {header!r}")
     _check(choices[-1].title == HINT, f"expected the hint last, got: {choices[-1].title!r}")
-    _check(result is rows[0], f"Enter on open should pick the first row, got: {result!r}")
+    _check(result == [rows[0]], f"Enter on open should pick the first row, got: {result!r}")
 
 
 def test_select_row_path_toggle_updates_header_and_rows(monkeypatch):
@@ -846,7 +855,7 @@ def test_apply_cpu_update_refreshes_titles_in_place():
     row = PortRow(port=8080, pids={123}, names={"node"}, users={"agniv"}, cpu=1.0)
     choice = questionary.Choice(title=format_row(row), value=row)
 
-    apply_cpu_update([choice], {123: 99.5}, False)
+    apply_cpu_update([choice], {123: 99.5}, format_row)
 
     _check("99.5%" in _title(choice), f"expected the new CPU in the title, got: {_title(choice)!r}")
     _check(row.cpu == 99.5, f"expected the row to carry the sample, got: {row.cpu!r}")
@@ -860,7 +869,7 @@ def test_apply_cpu_update_never_reorders_or_replaces_rows():
     ]
     choices = [questionary.Choice(title=format_row(row), value=row) for row in rows]
 
-    apply_cpu_update(choices, {1: 50.0, 2: 0.0}, False)
+    apply_cpu_update(choices, {1: 50.0, 2: 0.0}, format_row)
 
     values = [choice.value for choice in choices]
     _check([v.port for v in values if isinstance(v, PortRow)] == [3000, 8080], "expected row order preserved")
@@ -874,7 +883,7 @@ def test_apply_cpu_update_marks_an_evicted_process_unknown():
     row = PortRow(port=8080, pids={123}, names={"node"}, cpu=42.0)
     choice = questionary.Choice(title=format_row(row), value=row)
 
-    apply_cpu_update([choice], {}, False)
+    apply_cpu_update([choice], {}, format_row)
 
     _check(row.cpu is None, f"expected the CPU to become unknown, got: {row.cpu!r}")
     _check("?" in _title(choice), f"expected '?' in the title, got: {_title(choice)!r}")
@@ -898,6 +907,8 @@ def test_select_row_refreshes_cpu_while_open(monkeypatch):
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         def feeder():
+            time.sleep(0.1)
+            pipe.send_text(" ")   # mark the row: the repaint must keep the marker
             time.sleep(0.6)
             pipe.send_text("q")
 
@@ -907,6 +918,10 @@ def test_select_row_refreshes_cpu_while_open(monkeypatch):
     _check(
         any("88.8%" in render for render in renders),
         f"expected the live CPU value to be rendered, got: {renders[-2:]!r}",
+    )
+    _check(
+        any("[x] " in render and "88.8%" in render for render in renders),
+        f"expected the tick to keep the selection gutter, got: {renders[-2:]!r}",
     )
 
 
@@ -1024,7 +1039,7 @@ def test_live_tick_keeps_the_per_process_cpu_definition():
     group = ProcessRow(pids={111}, ports={3000, 3001, 3002}, names={"Code.exe"}, cpu=1.5)
     choice = questionary.Choice(title=format_row(group), value=group)
 
-    apply_cpu_update([choice], {111: 1.5}, False)
+    apply_cpu_update([choice], {111: 1.5}, format_row)
 
     _check(group.cpu == 1.5, f"expected 1.5% to stay 1.5%, got: {group.cpu!r}")
     _check("1.5%" in _title(choice), f"expected the steady value, got: {_title(choice)!r}")
@@ -1088,6 +1103,174 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
     )
 
 
+def test_space_marks_a_row_and_enter_picks_the_marked_set(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={1}, names={"a"}),
+        PortRow(port=3001, pids={2}, names={"b"}),
+        PortRow(port=8080, pids={3}, names={"c"}),
+    ]
+
+    result, choices = _drive_select_row(monkeypatch, " \x1b[B \r", rows)
+
+    body = _rows_of(choices)
+    _check(_title(body[0]).startswith("[x] "), f"expected row 1 marked, got: {_title(body[0])!r}")
+    _check(_title(body[2]).startswith("    "), f"expected row 3 unmarked, got: {_title(body[2])!r}")
+    picked = _picked(result)
+    _check(len(picked) == 2, f"expected 2 marked rows, got: {picked!r}")
+    _check([row_ports(row) for row in picked] == [[3000], [3001]], f"got: {picked!r}")
+
+
+def test_space_again_unmarks_a_row(monkeypatch):
+    rows = [PortRow(port=3000, pids={1}, names={"a"})]
+
+    result, choices = _drive_select_row(monkeypatch, "  \r", rows)
+
+    _check(_title(_rows_of(choices)[0]).startswith("    "), "expected the mark to be cleared")
+    picked = _picked(result)
+    _check(len(picked) == 1, "Enter should fall back to the pointed row")
+    _check(row_ports(picked[0]) == [3000], f"expected the pointed row, got: {picked!r}")
+
+
+def test_enter_without_marks_still_picks_the_pointed_row(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={1}, names={"a"}),
+        PortRow(port=8080, pids={2}, names={"b"}),
+    ]
+
+    result, _ = _drive_select_row(monkeypatch, "\x1b[B\r", rows)
+
+    _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
+
+
+def test_mark_survives_a_path_toggle(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={1}, names={"a"}, paths={r"C:\a.exe"}),
+        PortRow(port=8080, pids={2}, names={"b"}, paths={r"C:\b.exe"}),
+    ]
+
+    _, choices = _drive_select_row(monkeypatch, " p\r", rows, refresh_rows=lambda: rows)
+
+    body = _rows_of(choices)
+    _check(_title(body[0]).startswith("[x] "), f"expected the mark kept, got: {_title(body[0])!r}")
+    _check("PATH" in _title(choices[0]), f"expected the path column, got: {_title(choices[0])!r}")
+
+
+def test_switching_grouping_clears_the_marks(monkeypatch):
+    # regrouping changes what one row covers, so a port-level mark stops meaning "this row"
+    rows = [
+        PortRow(port=3000, pids={1}, names={"a"}),
+        PortRow(port=3001, pids={1}, names={"a"}),
+    ]
+
+    # mark both rows, so the mark covers the whole group and only clearing removes it
+    result, choices = _drive_select_row(monkeypatch, " \x1b[B g\r", rows)
+
+    _check(
+        all(not _title(choice).startswith("[x] ") for choice in _rows_of(choices)),
+        "expected the marks to be dropped when the view is regrouped",
+    )
+    _check(len(_picked(result)) == 1, f"expected a single pick, got: {result!r}")
+
+
+def test_kill_rows_reports_the_whole_batch(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"a"}),
+        PortRow(port=8080, pids={222}, names={"b"}),
+    ]
+    procs = {111: _FakeProcess(111), 222: _FakeProcess(222)}
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: procs[pid])
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: (list(ps), []))
+
+    result = kill_rows(rows)
+
+    _check(result.killed == [111, 222], f"expected both pids killed, got: {result.killed!r}")
+    _check("2 process(es)" in result.message, f"expected a batch message, got: {result.message!r}")
+    _check("3000, 8080" in result.message, f"expected both ports, got: {result.message!r}")
+    _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
+
+
+def test_kill_rows_refuses_the_whole_batch_when_one_row_is_protected(monkeypatch):
+    """All-or-nothing: nothing dies if any row turns out to be protected."""
+    terminated = []
+
+    class Proc:
+        def __init__(self, pid, name):
+            self.pid, self._name = pid, name
+
+        def name(self):
+            return self._name
+
+        def terminate(self):
+            terminated.append(self.pid)
+
+    procs = {111: Proc(111, "node"), 222: Proc(222, "svchost.exe")}
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: procs[pid])
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: (list(ps), []))
+
+    result = kill_rows(
+        [
+            PortRow(port=3000, pids={111}, names={"node"}),
+            PortRow(port=8080, pids={222}, names={"node"}),  # recycled / now protected
+        ]
+    )
+
+    _check(terminated == [], f"expected nothing terminated, got: {terminated!r}")
+    _check(result.killed == [], f"expected no kills, got: {result.killed!r}")
+    _check("nothing killed" in result.message, f"expected a refusal, got: {result.message!r}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_rows_treats_an_unreadable_process_as_blocked(monkeypatch):
+    def factory(pid):
+        if pid == 222:
+            raise psutil.AccessDenied(pid=pid)
+        return _FakeProcess(pid)
+
+    monkeypatch.setattr("pkport.main.psutil.Process", factory)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: (list(ps), []))
+
+    result = kill_rows(
+        [
+            PortRow(port=3000, pids={111}, names={"node"}),
+            PortRow(port=8080, pids={222}, names={"node"}),
+        ]
+    )
+
+    _check(result.killed == [], f"expected no kills, got: {result.killed!r}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_rows_ignores_a_process_that_already_died(monkeypatch):
+    """Gone is not blocked: the rest of the batch should still be killed."""
+    def factory(pid):
+        if pid == 222:
+            raise psutil.NoSuchProcess(pid=pid)
+        return _FakeProcess(pid)
+
+    monkeypatch.setattr("pkport.main.psutil.Process", factory)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: (list(ps), []))
+
+    result = kill_rows(
+        [
+            PortRow(port=3000, pids={111}, names={"node"}),
+            PortRow(port=8080, pids={222}, names={"node"}),
+        ]
+    )
+
+    _check(result.killed == [111], f"expected 111 killed, got: {result.killed!r}")
+
+
+def test_kill_rows_passes_a_single_row_result_through(monkeypatch):
+    row = PortRow(port=8080, pids={111}, names={"node"})
+    proc = _FakeProcess(111)
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda ps, timeout=2: ([proc], []))
+
+    result = kill_rows([row])
+
+    _check("Killed PID 111" in result.message, f"expected the single-row wording, got: {result.message!r}")
+
+
 def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
     rows = [
         PortRow(port=3000, pids={111}, names={"Code.exe"}, cpu=1.0),
@@ -1099,7 +1282,8 @@ def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
 
     body = _rows_of(choices)
     _check(len(body) == 2, f"expected the duplicates to collapse, got {len(body)} rows")
-    _check(_title(choices[0]).startswith("PORTS"), f"expected the grouped header, got: {_title(choices[0])!r}")
-    if not isinstance(result, ProcessRow):
-        raise AssertionError(f"expected a ProcessRow pick, got: {result!r}")
-    _check(result.ports == {3000, 3001}, f"expected both ports on the pick, got: {result.ports!r}")
+    _check("PORTS" in _title(choices[0]), f"expected the grouped header, got: {_title(choices[0])!r}")
+    picked = _picked(result)
+    if not picked or not isinstance(picked[0], ProcessRow):
+        raise AssertionError(f"expected a ProcessRow pick, got: {picked!r}")
+    _check(picked[0].ports == {3000, 3001}, f"expected both ports on the pick, got: {picked[0].ports!r}")

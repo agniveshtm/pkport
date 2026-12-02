@@ -187,6 +187,30 @@ is right-aligned so percentages line up; the rest are left-aligned.
 cannot leave the pointer on a different process (and `p` no longer keeps rows whose port has
 gone). `g` only pivots the rows already in hand, so it never rescans.
 
+### Multi-select
+
+`space` marks the pointed row and `Enter` returns the marked set, or the pointed row alone
+when nothing is marked — so single kills behave exactly as before. Each row's title starts
+with a fixed four-character gutter (`[x] ` or blanks) and the header carries the blank one,
+which is what keeps the columns aligned.
+
+Selection is tracked as a set of **ports**, not rows or row indices. Rows are unhashable and
+their identity changes on every scan, while a port is stable and survives both a rescan (`p`)
+and a re-render. It also survives regrouping, which is why `g` deliberately clears it:
+one flat row covers a single port but one grouped row covers several, so a mark would stop
+meaning "this row" the moment the view changed.
+
+A batch that contains a system-level row is refused **whole** rather than killed in part.
+That promise needs two checks, not one: `interactive_tui()` refuses on the scan-time names it
+rendered, and `kill_rows()` preflights every row's *live* identity before terminating
+anything. Without the preflight a row whose pid was recycled, or which stopped reporting a
+name, would be caught by `kill_row()`'s own revalidation only after the earlier rows were
+already dead — a partial kill caused by a check that was supposed to prevent exactly that.
+An already-dead process is not a block (there is nothing to kill); an unreadable one is.
+
+`kill_rows()` otherwise merges the per-row `KillResult`s into one message, and a single-row
+batch reuses that row's own wording so nothing reads differently for the common case.
+
 ### Live CPU
 
 While the picker is open, a daemon thread re-samples CPU every
