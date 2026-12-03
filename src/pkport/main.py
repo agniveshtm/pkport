@@ -476,6 +476,32 @@ def apply_cpu_update(
         choice.title = render(row)
 
 
+def _install_refresh(state: dict, rows: list[PortRow], force: bool) -> bool:
+    """Install a rescan into the picker state, unless doing so would be hostile.
+
+    Three refusals, each for a different reason:
+
+    - the tick must not move rows under a selection, so an unforced refresh is dropped
+      when anything is marked -- including when it was marked *during* the scan;
+    - a list where nothing can be picked would leave the picker unusable, so it is not
+      installed over a list that still has selectable rows;
+    - a mark belongs to the process that was marked, so it is dropped when that port is
+      held by different pids now (the port can be rebound between scans).
+
+    Returns whether the list was installed.
+    """
+    if not force and state["selected"]:
+        return False
+    if not any(row.pids for row in rows) and any(row.pids for row in state["rows"]):
+        return False
+    state["rows"] = rows
+    shown = {row.port: frozenset(row.pids) for row in rows}
+    state["selected"] = {
+        port: pids for port, pids in state["selected"].items() if shown.get(port) == pids
+    }
+    return True
+
+
 def _selectable_index(choices: list, prefer: set[int]) -> int:
     """Index of the row to point at: the one holding a preferred port, else the first."""
     fallback = 0
@@ -501,7 +527,8 @@ def select_row(
         "show_paths": False,
         "grouped": False,
         "rows": list(rows),
-        "selected": set(),  # ports, so a mark survives a rescan and a column toggle
+        # port -> the pids it was marked against, so a mark cannot outlive its process
+        "selected": {},
     }
     header = questionary.Separator(UNSELECTED_MARK + format_header(False, False))
     hint = questionary.Separator(HINT)
@@ -513,7 +540,10 @@ def select_row(
         return visible
 
     def is_marked(row: Row) -> bool:
-        return set(row_ports(row)) <= state["selected"]
+        if not row.pids:
+            return False
+        pids = frozenset(row.pids)
+        return all(state["selected"].get(port) == pids for port in row_ports(row))
 
     def label_for(row: Row) -> str:
         gutter = SELECTED_MARK if is_marked(row) else UNSELECTED_MARK
@@ -545,30 +575,39 @@ def select_row(
 
     bindings = cast(KeyBindings, question.application.key_bindings)
 
+    # the tick thread and the key handlers both swap `choices` and `state`, so they take
+    # turns; a swap assigns the list rather than mutating it, so a render already in
+    # flight keeps iterating the list it started with
+    lock = threading.RLock()
     stop = threading.Event()
     if refresh_cpu is not None or rescan is not None:
         app = question.application
+
+        def tick_values() -> None:
+            if refresh_cpu is None:
+                return
+            samples = refresh_cpu()
+            with lock:
+                apply_cpu_update(list(live), samples, label_for)
+                app.invalidate()
 
         def tick() -> None:
             # a daemon thread because prompt_toolkit's background tasks need the event
             # loop, which questionary owns; invalidate() is safe to call from a thread
             while not stop.wait(REFRESH_INTERVAL):
-                if state["selected"]:
-                    # rows must not move under a deliberate selection: refresh values only
-                    if refresh_cpu is not None:
-                        samples = refresh_cpu()
-                        with lock:
-                            apply_cpu_update(list(live), samples, label_for)
-                            app.invalidate()
-                elif rescan is not None:
-                    refresh(app)
-                elif refresh_cpu is not None:
-                    samples = refresh_cpu()
-                    with lock:
-                        apply_cpu_update(list(live), samples, label_for)
-                        app.invalidate()
+                try:
+                    if state["selected"]:
+                        # rows must not move under a deliberate selection: values only
+                        tick_values()
+                    elif rescan is not None:
+                        refresh(app)
+                    else:
+                        tick_values()
+                except Exception:
+                    # one bad scan must not take the refresher down for the whole session
+                    continue
 
-        threading.Thread(target=tick, name="pkport-cpu-tick", daemon=True).start()
+        threading.Thread(target=tick, name="pkport-refresh-tick", daemon=True).start()
 
     def control(app):
         return next(
@@ -583,20 +622,22 @@ def select_row(
     def inquirer_control(event):
         return control(event.app)
 
-    # the tick thread and the key handlers both swap `choices` and `state`, so they
-    # take turns; the swap itself is an attribute assignment, never a slice mutation,
-    # so a render already in flight keeps iterating the list it started with
-    lock = threading.RLock()
+    def refresh(app, force: bool = False) -> None:
+        """Re-read the scan and re-render, unless a selection appeared meanwhile.
 
-    def refresh(app) -> None:
-        """Re-read the scan and re-render, keeping the columns the user has on."""
+        The scan runs outside the lock — it takes a few hundred milliseconds and would
+        otherwise block every keypress — so the list is installed only if the selection
+        is still empty once the lock is held again. That is what makes "the timer pauses
+        while rows are marked" true rather than merely likely.
+        """
         if rescan is None:
             return
+        if not force and state["selected"]:
+            return
+        rows = rescan(state["show_paths"])
         with lock:
-            state["rows"] = rescan(state["show_paths"])
-            # a marked port that stopped listening must not stay marked in the background
-            state["selected"] &= {port for row in view() for port in row_ports(row)}
-            rerender(app)
+            if _install_refresh(state, rows, force):
+                rerender(app)
 
     def rerender(app) -> None:
         """Re-render in place, keeping the pointer on the same port if it survives."""
@@ -629,31 +670,37 @@ def select_row(
         row = ic.get_pointed_at().value if ic is not None else None
         if not isinstance(row, (PortRow, ProcessRow)):
             return
-        ports = set(row_ports(row))
-        if ports <= state["selected"]:
-            state["selected"] -= ports
-        else:
-            state["selected"] |= ports
-        rebuild(event)
+        with lock:
+            if is_marked(row):
+                for port in row_ports(row):
+                    state["selected"].pop(port, None)
+            else:
+                pids = frozenset(row.pids)
+                for port in row_ports(row):
+                    state["selected"][port] = pids
+            rerender(event.app)
 
     @bindings.add("r", eager=True)
     def refresh_list(event):
-        refresh(event.app)
+        refresh(event.app, force=True)
 
     @bindings.add("g", eager=True)
     def toggle_grouped(event):
-        state["grouped"] = not state["grouped"]
-        # regrouping changes what a single row covers, so a port-level mark would no
-        # longer mean "this row"; drop it rather than guess
-        state["selected"].clear()
-        rebuild(event)
+        with lock:
+            state["grouped"] = not state["grouped"]
+            # regrouping changes what a single row covers, so a port-level mark would no
+            # longer mean "this row"; drop it rather than guess
+            state["selected"].clear()
+            rerender(event.app)
 
     @bindings.add("p", eager=True)
     def toggle_paths(event):
-        state["show_paths"] = not state["show_paths"]
+        with lock:
+            state["show_paths"] = not state["show_paths"]
+            showing = state["show_paths"]
         # scan with paths only when the column is about to be shown
-        if state["show_paths"]:
-            refresh(event.app)
+        if showing:
+            refresh(event.app, force=True)
         else:
             rebuild(event)
 
@@ -669,6 +716,8 @@ def select_row(
         else:
             pointed = ic.get_pointed_at().value
             picked = [pointed] if isinstance(pointed, (PortRow, ProcessRow)) else []
+        if not picked:
+            return  # nothing selectable under the pointer: stay in the picker
         # exit without marking the question answered, so the picked
         # row's text is not appended to the "? Select a port to kill" line
         event.app.exit(result=picked)

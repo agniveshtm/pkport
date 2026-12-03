@@ -149,3 +149,9 @@
   took the port number next.
 - Reversed my own call on auto-refresh within the session: the "15% of a core" objection was
   wrong, because the CPU tick it replaces already pays for the `cpu_times()` pass.
+- Fixed the CodeAnt review on PR #38: the timer checked for marks before scanning and then
+  installed the result regardless, so a mark made during a scan was overwritten; marks were
+  keyed by port alone, so a rebound port inherited one; an unpickable rescan could replace a
+  usable list; and one bad scan killed the refresher thread. Marks now record the pid set they
+  were made against, the install is re-validated under the lock via `_install_refresh()`, and
+  the tick survives a transient failure.

@@ -213,7 +213,8 @@
   listening.
 - **Alternatives:** manual `r` only (the first version of this change); auto-refresh of
   values only, with new/vanished ports still needing `r`; dropping marks on every refresh
-  instead of intersecting them.
+  instead of intersecting them; holding the lock across the scan so the check and the install
+  cannot interleave.
 - **Why:** I first shipped manual-only, arguing a 2s poll would burn ~15% of a core for a
   list nobody may be watching. That was wrong on the numbers: the CPU tick was *already*
   paying 100-300ms every 2s, and the expensive part of a scan is the `cpu_times()` pass that
@@ -225,3 +226,10 @@
   The timer pauses on a non-empty selection because that is the one moment row churn can
   hurt: marks would be pruned out from under the user and the row under the pointer could
   change. Pruning rather than clearing keeps marks that still refer to something.
+  Superseded detail: the first version checked for marks *before* scanning and installed the
+  result unconditionally, and it keyed marks by port alone. Both were wrong under a 2s timer:
+  a mark made during a scan was overwritten by that scan, and a port that died and was rebound
+  kept its mark, so `Enter` could act on a process nobody marked. The scan now runs outside the
+  lock and the install is re-validated once the lock is held, and a mark records the pid set it
+  was made against — a rebind no longer matches. The lock is not held across the scan because a
+  few hundred milliseconds of blocked keypresses is a worse trade than a discarded scan.

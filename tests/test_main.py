@@ -31,6 +31,7 @@ from pkport.main import (
     format_header,
     format_row,
     interactive_tui,
+    _install_refresh,
     is_system_process,
     kill_row,
     kill_rows,
@@ -985,6 +986,88 @@ def _capture_renders(monkeypatch):
 
     monkeypatch.setattr(InquirerControl, "_get_choice_tokens", spy)
     return renders
+
+
+def _state(rows, selected=None):
+    return {"rows": list(rows), "selected": dict(selected or {})}
+
+
+def test_unforced_refresh_is_dropped_once_something_is_marked():
+    """The tick checked for marks before scanning; a mark made during the scan must win too."""
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    state = _state(old)
+    state["selected"][3000] = frozenset({111})  # marked while the scan was running
+
+    installed = _install_refresh(state, fresh, force=False)
+
+    _check(not installed, "an unforced refresh must not move rows under a selection")
+    _check(state["rows"] is not fresh, f"expected the old rows kept, got: {state['rows']!r}")
+
+
+def test_forced_refresh_applies_even_when_rows_are_marked():
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=8080, pids={222}, names={"python"}),
+    ]
+    state = _state(old, {3000: frozenset({111})})
+
+    installed = _install_refresh(state, fresh, force=True)
+
+    _check(installed, "r must be able to force a refresh")
+    _check(state["rows"] == fresh, "expected the new rows installed")
+    _check(state["selected"] == {3000: frozenset({111})}, "a mark that still applies is kept")
+
+
+def test_refresh_drops_a_mark_whose_port_is_held_by_another_process():
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    rebound = [PortRow(port=3000, pids={999}, names={"imposter"})]  # same port, new process
+    state = _state(old, {3000: frozenset({111})})
+
+    _install_refresh(state, rebound, force=True)
+
+    _check(state["selected"] == {}, f"expected the mark dropped, got: {state['selected']!r}")
+
+
+def test_refresh_will_not_install_an_unpickable_list():
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    unpickable = [PortRow(port=8080)]  # listening, but no pid to kill
+    state = _state(old)
+
+    installed = _install_refresh(state, unpickable, force=True)
+
+    _check(not installed, "expected the unpickable list refused")
+    _check(state["rows"] == old, "expected the usable list kept")
+
+
+def test_the_tick_survives_a_failing_scan(monkeypatch):
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    calls = {"n": 0}
+
+    def rescan(show_paths):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("net_connections blew up")
+        return fresh
+
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.6)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=rescan)
+
+    _check(calls["n"] >= 2, f"expected the refresher to keep going, got {calls['n']} scans")
+    _check(
+        any("8080" in render for render in renders),
+        f"expected the later scan to land, got: {renders[-1]!r}",
+    )
 
 
 def test_auto_refresh_updates_the_list_without_the_r_key(monkeypatch):
