@@ -233,3 +233,9 @@
   lock and the install is re-validated once the lock is held, and a mark records the pid set it
   was made against — a rebind no longer matches. The lock is not held across the scan because a
   few hundred milliseconds of blocked keypresses is a worse trade than a discarded scan.
+
+  Superseded detail: the tick first wrapped its body in `except Exception: continue`, which
+  Codacy flagged as *Try, Except, Continue* — and it was the wrong shape regardless, since an
+  unbounded swallow hides a persistent fault behind a list that merely looks stale. Failures
+  are now counted in `_record_refresh_failure()`: three consecutive failures stop the timer and
+  flag the header, `r` still refreshes by hand, and no `continue` sits inside a `try`.

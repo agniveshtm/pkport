@@ -155,3 +155,6 @@
   usable list; and one bad scan killed the refresher thread. Marks now record the pid set they
   were made against, the install is re-validated under the lock via `_install_refresh()`, and
   the tick survives a transient failure.
+- Fixed the Codacy finding on PR #38 (*Try, Except, Continue*): the refresher's
+  `except Exception: continue` is gone. Failures are counted by `_record_refresh_failure()`,
+  three in a row stop the timer and flag the header with the manual `r` fallback named.

@@ -112,6 +112,10 @@ CPU_SAMPLE_INTERVAL = 0.1
 # Windows with EDR active, dominated by cpu_times()), hence 2s rather than tighter.
 REFRESH_INTERVAL = 2.0
 
+# Consecutive failures after which the automatic refresh gives up and says so, rather
+# than swallowing errors forever and letting the list rot silently.
+MAX_REFRESH_FAILURES = 3
+
 # Process exit codes for the CLI, so a script can tell a kill apart from a refusal.
 EXIT_OK = 0  # at least one process was terminated
 EXIT_NOTHING = 1  # nothing to kill: not listening, no PID, or already gone
@@ -476,6 +480,19 @@ def apply_cpu_update(
         choice.title = render(row)
 
 
+def _record_refresh_failure(state: dict) -> bool:
+    """Count a failed scan; report whether the automatic refresh should give up.
+
+    Bounded rather than unbounded on purpose: a refresher that keeps retrying forever
+    hides a persistent fault behind a list that merely looks stale, and one that dies on
+    the first fault does the same. Three consecutive failures stops the timer and flags
+    the header, while `r` keeps working by hand.
+    """
+    state["failures"] += 1
+    state["stale"] = state["failures"] >= MAX_REFRESH_FAILURES
+    return state["stale"]
+
+
 def _install_refresh(state: dict, rows: list[PortRow], force: bool) -> bool:
     """Install a rescan into the picker state, unless doing so would be hostile.
 
@@ -529,8 +546,9 @@ def select_row(
         "rows": list(rows),
         # port -> the pids it was marked against, so a mark cannot outlive its process
         "selected": {},
+        "failures": 0,
+        "stale": False,
     }
-    header = questionary.Separator(UNSELECTED_MARK + format_header(False, False))
     hint = questionary.Separator(HINT)
     live: list[questionary.Choice] = []
 
@@ -545,9 +563,17 @@ def select_row(
         pids = frozenset(row.pids)
         return all(state["selected"].get(port) == pids for port in row_ports(row))
 
+    def header_text() -> str:
+        text = UNSELECTED_MARK + format_header(state["show_paths"], state["grouped"])
+        if state["stale"]:
+            text += "   ⚠ auto-refresh stopped, press r"
+        return text
+
     def label_for(row: Row) -> str:
         gutter = SELECTED_MARK if is_marked(row) else UNSELECTED_MARK
         return gutter + format_row(row, state["show_paths"])
+
+    header = questionary.Separator(header_text())
 
     def build_choices() -> list[questionary.Choice]:
         # annotated, otherwise the Separator seed infers list[Separator] and the rows
@@ -595,17 +621,15 @@ def select_row(
             # a daemon thread because prompt_toolkit's background tasks need the event
             # loop, which questionary owns; invalidate() is safe to call from a thread
             while not stop.wait(REFRESH_INTERVAL):
-                try:
-                    if state["selected"]:
-                        # rows must not move under a deliberate selection: values only
-                        tick_values()
-                    elif rescan is not None:
-                        refresh(app)
-                    else:
-                        tick_values()
-                except Exception:
-                    # one bad scan must not take the refresher down for the whole session
-                    continue
+                if state["stale"]:
+                    return  # gave up after repeated failures; `r` still refreshes by hand
+                if state["selected"]:
+                    # rows must not move under a deliberate selection: values only
+                    tick_values()
+                elif rescan is not None:
+                    refresh(app)
+                else:
+                    tick_values()
 
         threading.Thread(target=tick, name="pkport-refresh-tick", daemon=True).start()
 
@@ -634,8 +658,21 @@ def select_row(
             return
         if not force and state["selected"]:
             return
-        rows = rescan(state["show_paths"])
+        try:
+            rows = rescan(state["show_paths"])
+        except Exception:
+            # Deliberately broad and deliberately bounded: psutil can raise anything from
+            # OSError to RuntimeError depending on the platform and driver, and a refresher
+            # that dies on one of them leaves a stale list looking live. Counting means a
+            # persistent failure stops the timer and says so in the header instead of
+            # hiding in a loop forever.
+            with lock:
+                _record_refresh_failure(state)
+                rerender(app)
+            return
         with lock:
+            state["failures"] = 0
+            state["stale"] = False
             if _install_refresh(state, rows, force):
                 rerender(app)
 
@@ -644,7 +681,7 @@ def select_row(
         ic = control(app)
         if ic is None:
             return
-        header.title = UNSELECTED_MARK + format_header(state["show_paths"], state["grouped"])
+        header.title = header_text()
         pointed = ic.get_pointed_at().value if ic.choices else None
         keep = set(row_ports(pointed)) if isinstance(pointed, (PortRow, ProcessRow)) else set()
         choices = build_choices()

@@ -32,6 +32,7 @@ from pkport.main import (
     format_row,
     interactive_tui,
     _install_refresh,
+    _record_refresh_failure,
     is_system_process,
     kill_row,
     kill_rows,
@@ -1039,6 +1040,67 @@ def test_refresh_will_not_install_an_unpickable_list():
 
     _check(not installed, "expected the unpickable list refused")
     _check(state["rows"] == old, "expected the usable list kept")
+
+
+def test_refresh_gives_up_only_after_three_consecutive_failures():
+    state = {"failures": 0, "stale": False}
+
+    for expected in (False, False, True):
+        gave_up = _record_refresh_failure(state)
+        _check(gave_up is expected, f"expected stale={expected}, got: {state!r}")
+
+    state["failures"] = 0  # a successful scan resets the count
+    state["stale"] = False
+    _check(not _record_refresh_failure(state), "expected the counter to restart")
+    _check(state["failures"] == 1, f"expected one failure, got: {state!r}")
+
+
+def test_repeated_failures_stop_the_timer_and_flag_the_header(monkeypatch):
+    """A refresher that keeps failing must stop and say so, not spin silently."""
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+    calls = {"n": 0}
+
+    def rescan(show_paths):
+        calls["n"] += 1
+        raise RuntimeError("net_connections is broken")
+
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.8)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=rescan)
+
+    _check(
+        any("auto-refresh stopped" in render for render in renders),
+        f"expected the header to say it gave up, got: {renders[-1]!r}",
+    )
+    _check(
+        calls["n"] <= 4,
+        f"expected the timer to stop after {3} failures, got {calls['n']} scans",
+    )
+
+
+def test_manual_refresh_survives_a_failing_scan(monkeypatch):
+    """`r` is the fallback, so it must not propagate a scan failure into the picker."""
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+
+    def rescan(show_paths):
+        raise OSError("boom")
+
+    result, choices = _drive_select_row(monkeypatch, "rq", initial, rescan=rescan)
+
+    _check(result is None, f"expected a clean quit, got: {result!r}")
+    rows_left = _rows_of(choices)
+    _check(len(rows_left) == 1, "expected the original row kept")
+    _check(
+        _title(rows_left[0]).endswith("node                     ?                          ?"),
+        f"expected the list untouched by the failed scan, got: {_title(rows_left[0])!r}",
+    )
 
 
 def test_the_tick_survives_a_failing_scan(monkeypatch):

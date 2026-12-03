@@ -230,6 +230,12 @@ With nothing marked it runs the whole scan, so new and vanished ports appear. On
 marked it drops to the CPU-only pass: rows must not move under a deliberate selection, though
 the values keep updating. `r` forces the full refresh on demand.
 
+A scan that raises is counted rather than swallowed: after `MAX_REFRESH_FAILURES` (3)
+consecutive failures the automatic refresh stops and the header says so — `⚠ auto-refresh
+stopped, press r` — because a refresher that retries a broken scan forever, or dies on the
+first one, both leave a stale list looking live. `r` keeps working by hand. There is no
+`try/except/continue` in the loop: the policy lives in `_record_refresh_failure()`.
+
 The scan runs *outside* the lock — it takes a few hundred milliseconds and would otherwise
 block every keypress — so the result is installed only if the decision still holds when the
 lock is taken again. A mark made while a scan was running therefore wins: that result is
