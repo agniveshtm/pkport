@@ -23,6 +23,7 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 - **Live CPU** — while the picker is open the `CPU` column re-reads every couple of seconds, so a process that starts burning a core shows up without relaunching.
 - **Grouped view** — press `g` to collapse ports held by the same process into one row, showing that process once instead of once per port, so an editor holding six ports takes one line instead of six.
 - **Kill several at once** — `space` marks rows and `Enter` kills the marked set after a single confirmation, instead of one trip through the picker per port.
+- **Live list** — the picker rescans and redraws every couple of seconds, so a server that died (or appeared) shows up on its own like a task manager. `r` forces an immediate refresh. While rows are marked the rescan pauses so nothing moves under your selection, but the CPU numbers keep ticking.
 - **Kill by port** — `pkport -k <PORT>` (CLI) or press `a` in the TUI to type a custom port and terminate it.
 - **Safe by default** — asks for confirmation before killing, with `-y` to bypass.
 - **Robust error handling** — gracefully handles `AccessDenied` (permission errors) and `NoSuchProcess` (already-gone processes).
@@ -108,6 +109,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `Enter`  | Kill the marked rows, or the highlighted one |
 | `p`      | Toggle the process executable path column |
 | `g`      | Group ports by process (and back)         |
+| `r`      | Rescan and redraw now (the list also self-refreshes) |
 | `a`      | Kill a custom port (prompts for the number) |
 | `q`      | Quit the picker                           |
 

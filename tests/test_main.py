@@ -31,6 +31,8 @@ from pkport.main import (
     format_header,
     format_row,
     interactive_tui,
+    _install_refresh,
+    _record_refresh_failure,
     is_system_process,
     kill_row,
     kill_rows,
@@ -459,7 +461,7 @@ def test_list_plain_header_matches_row_width(monkeypatch):
     _check(len(header) == len(row), f"header and row widths differ: {header!r} vs {row!r}")
 
 
-def _drive_select_row(monkeypatch, keys, rows, refresh_rows=None):
+def _drive_select_row(monkeypatch, keys, rows, rescan=None):
     """Run the picker headlessly, feeding `keys`; return (result, live choices).
 
     The choices are read from the control after the run, because the `p` and `g`
@@ -480,7 +482,7 @@ def _drive_select_row(monkeypatch, keys, rows, refresh_rows=None):
     monkeypatch.setattr("pkport.main.questionary.select", spy)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(keys)
-        result = select_row(rows, refresh_rows=refresh_rows or (lambda: rows))
+        result = select_row(rows, rescan=rescan or (lambda show_paths: rows))
     return result, captured["ic"].choices
 
 
@@ -890,7 +892,7 @@ def test_apply_cpu_update_marks_an_evicted_process_unknown():
 
 
 def test_select_row_refreshes_cpu_while_open(monkeypatch):
-    monkeypatch.setattr("pkport.main.CPU_REFRESH_INTERVAL", 0.05)
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
     rows = [PortRow(port=8080, pids={123}, names={"node"}, users={"agniv"}, cpu=1.0)]
     renders = []
     real = InquirerControl._get_choice_tokens
@@ -962,7 +964,7 @@ def test_path_toggle_rescans_and_drops_ports_that_vanished(monkeypatch):
         PortRow(port=8080, pids={999}, names={"python"}, paths={r"C:\python.exe"}),
     ]
 
-    _, choices = _drive_select_row(monkeypatch, "pq", rows, refresh_rows=lambda: refreshed)
+    _, choices = _drive_select_row(monkeypatch, "pq", rows, rescan=lambda show_paths: refreshed)
 
     titles = " | ".join(_title(choice) for choice in _rows_of(choices))
     _check("3000" not in titles, f"expected the vanished port gone, got: {titles!r}")
@@ -972,6 +974,281 @@ def test_path_toggle_rescans_and_drops_ports_that_vanished(monkeypatch):
         _title(choices[0]).endswith("PATH"),
         f"expected PATH in the header, got: {_title(choices[0])!r}",
     )
+
+
+def _capture_renders(monkeypatch):
+    renders = []
+    real = InquirerControl._get_choice_tokens
+
+    def spy(self):
+        tokens = real(self)
+        renders.append("".join(text for _, text in tokens))
+        return tokens
+
+    monkeypatch.setattr(InquirerControl, "_get_choice_tokens", spy)
+    return renders
+
+
+def _state(rows, selected=None):
+    return {"rows": list(rows), "selected": dict(selected or {})}
+
+
+def test_unforced_refresh_is_dropped_once_something_is_marked():
+    """The tick checked for marks before scanning; a mark made during the scan must win too."""
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    state = _state(old)
+    state["selected"][3000] = frozenset({111})  # marked while the scan was running
+
+    installed = _install_refresh(state, fresh, force=False)
+
+    _check(not installed, "an unforced refresh must not move rows under a selection")
+    _check(state["rows"] is not fresh, f"expected the old rows kept, got: {state['rows']!r}")
+
+
+def test_forced_refresh_applies_even_when_rows_are_marked():
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=8080, pids={222}, names={"python"}),
+    ]
+    state = _state(old, {3000: frozenset({111})})
+
+    installed = _install_refresh(state, fresh, force=True)
+
+    _check(installed, "r must be able to force a refresh")
+    _check(state["rows"] == fresh, "expected the new rows installed")
+    _check(state["selected"] == {3000: frozenset({111})}, "a mark that still applies is kept")
+
+
+def test_refresh_drops_a_mark_whose_port_is_held_by_another_process():
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    rebound = [PortRow(port=3000, pids={999}, names={"imposter"})]  # same port, new process
+    state = _state(old, {3000: frozenset({111})})
+
+    _install_refresh(state, rebound, force=True)
+
+    _check(state["selected"] == {}, f"expected the mark dropped, got: {state['selected']!r}")
+
+
+def test_refresh_will_not_install_an_unpickable_list():
+    old = [PortRow(port=3000, pids={111}, names={"node"})]
+    unpickable = [PortRow(port=8080)]  # listening, but no pid to kill
+    state = _state(old)
+
+    installed = _install_refresh(state, unpickable, force=True)
+
+    _check(not installed, "expected the unpickable list refused")
+    _check(state["rows"] == old, "expected the usable list kept")
+
+
+def test_refresh_gives_up_only_after_three_consecutive_failures():
+    state = {"failures": 0, "stale": False}
+
+    for expected in (False, False, True):
+        gave_up = _record_refresh_failure(state)
+        _check(gave_up is expected, f"expected stale={expected}, got: {state!r}")
+
+    state["failures"] = 0  # a successful scan resets the count
+    state["stale"] = False
+    _check(not _record_refresh_failure(state), "expected the counter to restart")
+    _check(state["failures"] == 1, f"expected one failure, got: {state!r}")
+
+
+def test_repeated_failures_stop_the_timer_and_flag_the_header(monkeypatch):
+    """A refresher that keeps failing must stop and say so, not spin silently."""
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+    calls = {"n": 0}
+
+    def rescan(show_paths):
+        calls["n"] += 1
+        raise RuntimeError("net_connections is broken")
+
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.8)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=rescan)
+
+    _check(
+        any("auto-refresh stopped" in render for render in renders),
+        f"expected the header to say it gave up, got: {renders[-1]!r}",
+    )
+    _check(
+        calls["n"] <= 4,
+        f"expected the timer to stop after {3} failures, got {calls['n']} scans",
+    )
+
+
+def test_manual_refresh_survives_a_failing_scan(monkeypatch):
+    """`r` is the fallback, so it must not propagate a scan failure into the picker."""
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+
+    def rescan(show_paths):
+        raise OSError("boom")
+
+    result, choices = _drive_select_row(monkeypatch, "rq", initial, rescan=rescan)
+
+    _check(result is None, f"expected a clean quit, got: {result!r}")
+    rows_left = _rows_of(choices)
+    _check(len(rows_left) == 1, "expected the original row kept")
+    _check(
+        _title(rows_left[0]).endswith("node                     ?                          ?"),
+        f"expected the list untouched by the failed scan, got: {_title(rows_left[0])!r}",
+    )
+
+
+def test_the_tick_survives_a_failing_scan(monkeypatch):
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    calls = {"n": 0}
+
+    def rescan(show_paths):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("net_connections blew up")
+        return fresh
+
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.6)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=rescan)
+
+    _check(calls["n"] >= 2, f"expected the refresher to keep going, got {calls['n']} scans")
+    _check(
+        any("8080" in render for render in renders),
+        f"expected the later scan to land, got: {renders[-1]!r}",
+    )
+
+
+def test_auto_refresh_updates_the_list_without_the_r_key(monkeypatch):
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.6)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=lambda show_paths: fresh)
+
+    _check(
+        any("8080" in render for render in renders),
+        f"expected the new port to appear on its own, got: {renders[-1]!r}",
+    )
+
+
+def test_auto_refresh_is_paused_while_rows_are_marked(monkeypatch):
+    """Values keep ticking, but the rows must not move under a deliberate selection."""
+    # interval long enough that the mark is in place before the first tick
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.2)
+    initial = [PortRow(port=3000, pids={111}, names={"node"}, cpu=1.0)]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.05)
+            pipe.send_text(" ")   # mark the row before any tick fires
+            time.sleep(0.75)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=lambda show_paths: fresh, refresh_cpu=lambda: {111: 42.0})
+
+    last = renders[-1]
+    _check("3000" in last, f"expected the marked row kept, got: {last!r}")
+    _check("8080" not in last, f"expected no row churn while marked, got: {last!r}")
+    _check("42.0%" in last, f"expected the CPU to keep updating, got: {last!r}")
+
+
+def test_r_refreshes_the_list_in_place(monkeypatch):
+    """A port that appeared shows up, a port that vanished goes, without leaving the picker."""
+    rows = [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=8080, pids={222}, names={"python"}),
+    ]
+    refreshed = [
+        PortRow(port=8080, pids={222}, names={"python"}),   # survived
+        PortRow(port=9999, pids={333}, names={"newproc"}),  # appeared
+    ]
+
+    _, choices = _drive_select_row(monkeypatch, "rq", rows, rescan=lambda show_paths: refreshed)
+
+    titles = " | ".join(_title(choice) for choice in _rows_of(choices))
+    _check("3000" not in titles, f"expected the vanished port gone, got: {titles!r}")
+    _check("8080" in titles, f"expected the surviving port kept, got: {titles!r}")
+    _check("9999" in titles, f"expected the new port to appear, got: {titles!r}")
+
+
+def test_r_keeps_the_pointer_on_the_same_port(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"a"}),
+        PortRow(port=8080, pids={222}, names={"b"}),
+    ]
+    refreshed = [
+        PortRow(port=1111, pids={333}, names={"new"}),  # appears ahead of the pointed row
+        PortRow(port=8080, pids={222}, names={"b"}),
+    ]
+
+    result, _ = _drive_select_row(
+        monkeypatch, "\x0er\r", rows, rescan=lambda show_paths: refreshed
+    )
+
+    # down -> 8080, refresh, Enter: the pointer must still be on 8080 even though 1111 sorts first
+    _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
+
+
+def test_rescan_is_asked_for_the_columns_currently_shown(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"a"}, paths={r"C:\a.exe"})]
+    asked = []
+
+    def rescan(show_paths):
+        asked.append(show_paths)
+        return rows
+
+    # r with paths off, then p turns them on, then r again, then quit
+    _drive_select_row(monkeypatch, "rprq", rows, rescan=rescan)
+
+    _check(asked == [False, True, True], f"expected [False, True, True], got: {asked!r}")
+
+
+def test_r_drops_a_mark_whose_port_stops_listening(monkeypatch):
+    """A mark must not silently re-arm if that port later comes back under another process."""
+    rows = [
+        PortRow(port=3000, pids={111}, names={"a"}),
+        PortRow(port=8080, pids={222}, names={"b"}),
+    ]
+    scans = [
+        [PortRow(port=8080, pids={222}, names={"b"})],                    # 3000 goes away
+        [PortRow(port=3000, pids={999}, names={"imposter"}),              # ...and comes back
+         PortRow(port=8080, pids={222}, names={"b"})],
+    ]
+
+    def rescan(show_paths):
+        return scans.pop(0) if scans else rows
+
+    result, choices = _drive_select_row(monkeypatch, " rr\r", rows, rescan=rescan)
+
+    _check(
+        all(not _title(choice).startswith("[x] ") for choice in _rows_of(choices)),
+        f"expected the stale mark dropped, got: {[_title(c) for c in _rows_of(choices)]!r}",
+    )
+    _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
 
 
 def test_group_by_process_collapses_one_process_holding_many_ports():
@@ -1077,7 +1354,7 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
 
     picks = {"n": 0}
 
-    def fake_select(rows, refresh_rows=None, refresh_cpu=None):
+    def fake_select(rows, rescan=None, refresh_cpu=None):
         picks["n"] += 1
         return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
 
@@ -1148,7 +1425,7 @@ def test_mark_survives_a_path_toggle(monkeypatch):
         PortRow(port=8080, pids={2}, names={"b"}, paths={r"C:\b.exe"}),
     ]
 
-    _, choices = _drive_select_row(monkeypatch, " p\r", rows, refresh_rows=lambda: rows)
+    _, choices = _drive_select_row(monkeypatch, " p\r", rows, rescan=lambda show_paths: rows)
 
     body = _rows_of(choices)
     _check(_title(body[0]).startswith("[x] "), f"expected the mark kept, got: {_title(body[0])!r}")

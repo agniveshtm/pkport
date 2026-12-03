@@ -203,3 +203,39 @@
   had been recycled into a system process was still caught — but only after the earlier rows
   were already dead, which is the partial kill the refusal exists to prevent. `kill_rows()`
   now checks each row's live identity first, so the batch either goes through or does not.
+
+## 2026-12-02 — The picker refreshes itself, and pauses while rows are marked
+
+- **Decision:** a daemon thread re-reads the scan every `REFRESH_INTERVAL` (2s) and repaints:
+  a full rescan when nothing is marked, the cheap CPU-only pass once anything is. `r` forces
+  the full refresh on demand. The loader is `rescan(show_paths)`, so a refresh only pays for
+  executable paths when that column is on, and a refresh prunes marks whose port stopped
+  listening.
+- **Alternatives:** manual `r` only (the first version of this change); auto-refresh of
+  values only, with new/vanished ports still needing `r`; dropping marks on every refresh
+  instead of intersecting them; holding the lock across the scan so the check and the install
+  cannot interleave.
+- **Why:** I first shipped manual-only, arguing a 2s poll would burn ~15% of a core for a
+  list nobody may be watching. That was wrong on the numbers: the CPU tick was *already*
+  paying 100-300ms every 2s, and the expensive part of a scan is the `cpu_times()` pass that
+  tick performs anyway — the full rescan measured 130-325ms, so the marginal cost is the
+  ~12ms of `name`/`username` reads. A stale list is also a worse default than a live one;
+  task managers refresh themselves and nobody asks them to. Refreshing values only was
+  rejected because it gives the worst of both: the numbers move, so the list *looks* live,
+  but the thing you actually care about — a port appearing or dying — still needs a keypress.
+  The timer pauses on a non-empty selection because that is the one moment row churn can
+  hurt: marks would be pruned out from under the user and the row under the pointer could
+  change. Pruning rather than clearing keeps marks that still refer to something.
+  Superseded detail: the first version checked for marks *before* scanning and installed the
+  result unconditionally, and it keyed marks by port alone. Both were wrong under a 2s timer:
+  a mark made during a scan was overwritten by that scan, and a port that died and was rebound
+  kept its mark, so `Enter` could act on a process nobody marked. The scan now runs outside the
+  lock and the install is re-validated once the lock is held, and a mark records the pid set it
+  was made against — a rebind no longer matches. The lock is not held across the scan because a
+  few hundred milliseconds of blocked keypresses is a worse trade than a discarded scan.
+
+  Superseded detail: the tick first wrapped its body in `except Exception: continue`, which
+  Codacy flagged as *Try, Except, Continue* — and it was the wrong shape regardless, since an
+  unbounded swallow hides a persistent fault behind a list that merely looks stale. Failures
+  are now counted in `_record_refresh_failure()`: three consecutive failures stop the timer and
+  flag the header, `r` still refreshes by hand, and no `continue` sits inside a `try`.

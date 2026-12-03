@@ -139,3 +139,22 @@
   killed sequentially, so a row whose pid had been recycled was refused by `kill_row()`'s own
   revalidation only after the earlier rows were already dead. `kill_rows()` now preflights
   every row's live identity before terminating any of them.
+- Implemented #22: the picker now refreshes itself every 2s, like a task manager. `r` stays
+  as the manual fallback. The tick does a full rescan while nothing is marked and drops to the
+  CPU-only pass once something is, so rows never move under a selection; tick and key
+  handlers share one lock and swap the choice list by assignment rather than mutating it. The
+  loader is `rescan(show_paths)` instead of a lambda hardcoding `collect_paths=True`, so a
+  refresh only pays for executable paths when that column is on, and a refresh prunes marks
+  whose port stopped listening — a stale mark would otherwise re-arm against whatever process
+  took the port number next.
+- Reversed my own call on auto-refresh within the session: the "15% of a core" objection was
+  wrong, because the CPU tick it replaces already pays for the `cpu_times()` pass.
+- Fixed the CodeAnt review on PR #38: the timer checked for marks before scanning and then
+  installed the result regardless, so a mark made during a scan was overwritten; marks were
+  keyed by port alone, so a rebound port inherited one; an unpickable rescan could replace a
+  usable list; and one bad scan killed the refresher thread. Marks now record the pid set they
+  were made against, the install is re-validated under the lock via `_install_refresh()`, and
+  the tick survives a transient failure.
+- Fixed the Codacy finding on PR #38 (*Try, Except, Continue*): the refresher's
+  `except Exception: continue` is gone. Failures are counted by `_record_refresh_failure()`,
+  three in a row stop the timer and flag the header with the manual `r` fallback named.
