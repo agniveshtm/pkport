@@ -139,3 +139,13 @@
   killed sequentially, so a row whose pid had been recycled was refused by `kill_row()`'s own
   revalidation only after the earlier rows were already dead. `kill_rows()` now preflights
   every row's live identity before terminating any of them.
+- Implemented #22: the picker now refreshes itself every 2s, like a task manager. `r` stays
+  as the manual fallback. The tick does a full rescan while nothing is marked and drops to the
+  CPU-only pass once something is, so rows never move under a selection; tick and key
+  handlers share one lock and swap the choice list by assignment rather than mutating it. The
+  loader is `rescan(show_paths)` instead of a lambda hardcoding `collect_paths=True`, so a
+  refresh only pays for executable paths when that column is on, and a refresh prunes marks
+  whose port stopped listening — a stale mark would otherwise re-arm against whatever process
+  took the port number next.
+- Reversed my own call on auto-refresh within the session: the "15% of a core" objection was
+  wrong, because the CPU tick it replaces already pays for the `cpu_times()` pass.

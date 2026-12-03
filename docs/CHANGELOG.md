@@ -17,6 +17,9 @@ and `pkport.exe`.
 - `pkport --version` reports the installed version, read from package metadata so
   `pyproject.toml` stays the single source of truth. The standalone `.exe` bundles that
   metadata, so it no longer says `unknown`.
+- The picker now refreshes itself every couple of seconds, so a port that appeared or died
+  while the list was open shows up without relaunching. `r` forces an immediate refresh, and
+  the timer pauses while rows are marked so nothing moves under a selection.
 - Multi-select in the picker: `space` marks rows and `Enter` kills the whole marked set after a
   single confirmation, so clearing five servers is one pass instead of five. A batch is
   all-or-nothing — if any selected row turns out to be a protected or unverifiable process,

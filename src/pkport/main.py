@@ -107,11 +107,10 @@ UNSELECTED_MARK = "    "
 # priming call followed by this wait before the second, meaningful reading.
 CPU_SAMPLE_INTERVAL = 0.1
 
-# How often the open picker re-reads CPU for the rows already on screen. A warm
-# ProcCache makes this a single pass with no priming sleep, but each pass still
-# costs one cpu_times() read per process: measured 100-300ms per tick for ~30
-# processes on Windows with EDR active, hence 2s rather than a tighter cadence.
-CPU_REFRESH_INTERVAL = 2.0
+# How often the open picker re-reads the scan and repaints. A full warm rescan costs
+# about the same as the CPU-only pass it replaces (~130-325ms for ~30 processes on
+# Windows with EDR active, dominated by cpu_times()), hence 2s rather than tighter.
+REFRESH_INTERVAL = 2.0
 
 # Process exit codes for the CLI, so a script can tell a kill apart from a refusal.
 EXIT_OK = 0  # at least one process was terminated
@@ -495,7 +494,7 @@ def _selectable_index(choices: list, prefer: set[int]) -> int:
 
 def select_row(
     rows: list[PortRow],
-    refresh_rows: Callable[[], list[PortRow]] | None = None,
+    rescan: Callable[[bool], list[PortRow]] | None = None,
     refresh_cpu: Callable[[], dict[int, float]] | None = None,
 ) -> list[Row] | CustomPortRequest | None:
     state: dict = {
@@ -547,41 +546,74 @@ def select_row(
     bindings = cast(KeyBindings, question.application.key_bindings)
 
     stop = threading.Event()
-    if refresh_cpu is not None:
+    if refresh_cpu is not None or rescan is not None:
         app = question.application
 
         def tick() -> None:
             # a daemon thread because prompt_toolkit's background tasks need the event
             # loop, which questionary owns; invalidate() is safe to call from a thread
-            while not stop.wait(CPU_REFRESH_INTERVAL):
-                # a copy, so a rebuild on the UI thread cannot mutate the list mid-walk
-                apply_cpu_update(list(live), refresh_cpu(), label_for)
-                app.invalidate()
+            while not stop.wait(REFRESH_INTERVAL):
+                if state["selected"]:
+                    # rows must not move under a deliberate selection: refresh values only
+                    if refresh_cpu is not None:
+                        samples = refresh_cpu()
+                        with lock:
+                            apply_cpu_update(list(live), samples, label_for)
+                            app.invalidate()
+                elif rescan is not None:
+                    refresh(app)
+                elif refresh_cpu is not None:
+                    samples = refresh_cpu()
+                    with lock:
+                        apply_cpu_update(list(live), samples, label_for)
+                        app.invalidate()
 
         threading.Thread(target=tick, name="pkport-cpu-tick", daemon=True).start()
 
-    def inquirer_control(event):
+    def control(app):
         return next(
             (
                 w.content
-                for w in event.app.layout.find_all_windows()
+                for w in app.layout.find_all_windows()
                 if isinstance(w.content, InquirerControl)
             ),
             None,
         )
 
-    def rebuild(event) -> None:
-        """Re-render the list in place, keeping the pointer on the same port if it survives."""
-        ic = inquirer_control(event)
+    def inquirer_control(event):
+        return control(event.app)
+
+    # the tick thread and the key handlers both swap `choices` and `state`, so they
+    # take turns; the swap itself is an attribute assignment, never a slice mutation,
+    # so a render already in flight keeps iterating the list it started with
+    lock = threading.RLock()
+
+    def refresh(app) -> None:
+        """Re-read the scan and re-render, keeping the columns the user has on."""
+        if rescan is None:
+            return
+        with lock:
+            state["rows"] = rescan(state["show_paths"])
+            # a marked port that stopped listening must not stay marked in the background
+            state["selected"] &= {port for row in view() for port in row_ports(row)}
+            rerender(app)
+
+    def rerender(app) -> None:
+        """Re-render in place, keeping the pointer on the same port if it survives."""
+        ic = control(app)
         if ic is None:
             return
         header.title = UNSELECTED_MARK + format_header(state["show_paths"], state["grouped"])
         pointed = ic.get_pointed_at().value if ic.choices else None
         keep = set(row_ports(pointed)) if isinstance(pointed, (PortRow, ProcessRow)) else set()
         choices = build_choices()
-        ic.choices[:] = choices
+        ic.choices = choices
         ic.pointed_at = _selectable_index(choices, keep)
-        event.app.invalidate()
+        app.invalidate()
+
+    def rebuild(event) -> None:
+        with lock:
+            rerender(event.app)
 
     @bindings.add("q", eager=True)
     def cancel_selection(event):
@@ -604,6 +636,10 @@ def select_row(
             state["selected"] |= ports
         rebuild(event)
 
+    @bindings.add("r", eager=True)
+    def refresh_list(event):
+        refresh(event.app)
+
     @bindings.add("g", eager=True)
     def toggle_grouped(event):
         state["grouped"] = not state["grouped"]
@@ -616,9 +652,10 @@ def select_row(
     def toggle_paths(event):
         state["show_paths"] = not state["show_paths"]
         # scan with paths only when the column is about to be shown
-        if state["show_paths"] and refresh_rows is not None:
-            state["rows"] = refresh_rows()
-        rebuild(event)
+        if state["show_paths"]:
+            refresh(event.app)
+        else:
+            rebuild(event)
 
     @bindings.add(Keys.ControlM, eager=True)
     def pick_row(event):
@@ -765,7 +802,9 @@ def interactive_tui(subtitle: str) -> None:
             return
         picked = select_row(
             rows,
-            refresh_rows=lambda: collect_listening_ports(collect_paths=True, cache=cache),
+            rescan=lambda show_paths: collect_listening_ports(
+                collect_paths=show_paths, cache=cache
+            ),
             # CPU-only: skips the per-process name/owner reads a full scan repeats
             refresh_cpu=lambda: _sample_cpu(cache),
         )

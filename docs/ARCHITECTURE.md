@@ -182,10 +182,17 @@ is right-aligned so percentages line up; the rest are left-aligned.
   `collect_paths=True`), `g` switches between the flat and grouped views, and `ControlM`
   picks the pointed-at row without marking the question answered.
 
-`p` and `g` both go through one `rebuild()`: it re-renders the whole choice list from
+`p`, `g` and `r` all end in one `rebuild()`: it re-renders the whole choice list from
 `state["rows"]` and maps the pointer **by port**, not by index, so a port that disappeared
-cannot leave the pointer on a different process (and `p` no longer keeps rows whose port has
-gone). `g` only pivots the rows already in hand, so it never rescans.
+cannot leave the pointer on a different process. `g` only pivots the rows already in hand, so
+it never rescans; `p` and `r` go through `refresh()`, which re-reads the scan.
+
+`refresh()` asks the caller for a rescan with the columns *currently shown*
+(`rescan(show_paths)`), rather than the fixed `collect_paths=True` the `p` toggle used to
+hardcode — otherwise pressing `r` with the path column off would pay for paths nobody asked
+for. It also prunes the marks to ports that still listen: a mark on a port that stopped
+listening would otherwise re-arm silently if that port number came back under a different
+process.
 
 ### Multi-select
 
@@ -211,19 +218,24 @@ An already-dead process is not a block (there is nothing to kill); an unreadable
 `kill_rows()` otherwise merges the per-row `KillResult`s into one message, and a single-row
 batch reuses that row's own wording so nothing reads differently for the common case.
 
-### Live CPU
+### Live view
 
-While the picker is open, a daemon thread re-samples CPU every
-`CPU_REFRESH_INTERVAL` and calls `application.invalidate()` — documented as the
-thread-safe way to trigger a repaint. A thread rather than prompt_toolkit's
+While the picker is open, a daemon thread re-reads the scan every `REFRESH_INTERVAL` and
+calls `application.invalidate()` — documented as the thread-safe way to trigger a repaint.
+With nothing marked it re-runs the whole scan, so new and vanished ports appear; once
+anything is marked it drops to the CPU-only pass, because rows must not move under a
+deliberate selection. `r` forces the full refresh on demand. The tick and the key handlers
+swap `choices` and `state` under one `RLock`, and a swap assigns the list rather than
+mutating it in place, so a render already in flight keeps iterating the list it started with. A thread rather than prompt_toolkit's
 `create_background_task()` because that needs a running event loop, which questionary
 owns; it is also documented as not threadsafe.
 
 Two deliberate constraints:
 
-- **CPU only.** The tick calls `_sample_cpu()` alone, skipping the per-process
-  `name`/`username`/`exe` reads a full scan repeats. That is roughly a third of the
-  cost of a rescan.
+- **CPU only while marked.** The paused tick calls `_sample_cpu()` alone, skipping the
+  per-process `name`/`username`/`exe` reads a full scan repeats. With nothing marked the
+  full rescan is affordable: the expensive part is the `cpu_times()` pass, which the
+  CPU-only tick pays anyway.
 - **Never reorders.** `apply_cpu_update()` rewrites the CPU column of the rows already
   on screen and touches nothing else. Rows are never added, removed, or sorted, so the
   pointer cannot end up on a different process than the one the user aimed at — the one

@@ -459,7 +459,7 @@ def test_list_plain_header_matches_row_width(monkeypatch):
     _check(len(header) == len(row), f"header and row widths differ: {header!r} vs {row!r}")
 
 
-def _drive_select_row(monkeypatch, keys, rows, refresh_rows=None):
+def _drive_select_row(monkeypatch, keys, rows, rescan=None):
     """Run the picker headlessly, feeding `keys`; return (result, live choices).
 
     The choices are read from the control after the run, because the `p` and `g`
@@ -480,7 +480,7 @@ def _drive_select_row(monkeypatch, keys, rows, refresh_rows=None):
     monkeypatch.setattr("pkport.main.questionary.select", spy)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(keys)
-        result = select_row(rows, refresh_rows=refresh_rows or (lambda: rows))
+        result = select_row(rows, rescan=rescan or (lambda show_paths: rows))
     return result, captured["ic"].choices
 
 
@@ -890,7 +890,7 @@ def test_apply_cpu_update_marks_an_evicted_process_unknown():
 
 
 def test_select_row_refreshes_cpu_while_open(monkeypatch):
-    monkeypatch.setattr("pkport.main.CPU_REFRESH_INTERVAL", 0.05)
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
     rows = [PortRow(port=8080, pids={123}, names={"node"}, users={"agniv"}, cpu=1.0)]
     renders = []
     real = InquirerControl._get_choice_tokens
@@ -962,7 +962,7 @@ def test_path_toggle_rescans_and_drops_ports_that_vanished(monkeypatch):
         PortRow(port=8080, pids={999}, names={"python"}, paths={r"C:\python.exe"}),
     ]
 
-    _, choices = _drive_select_row(monkeypatch, "pq", rows, refresh_rows=lambda: refreshed)
+    _, choices = _drive_select_row(monkeypatch, "pq", rows, rescan=lambda show_paths: refreshed)
 
     titles = " | ".join(_title(choice) for choice in _rows_of(choices))
     _check("3000" not in titles, f"expected the vanished port gone, got: {titles!r}")
@@ -972,6 +972,138 @@ def test_path_toggle_rescans_and_drops_ports_that_vanished(monkeypatch):
         _title(choices[0]).endswith("PATH"),
         f"expected PATH in the header, got: {_title(choices[0])!r}",
     )
+
+
+def _capture_renders(monkeypatch):
+    renders = []
+    real = InquirerControl._get_choice_tokens
+
+    def spy(self):
+        tokens = real(self)
+        renders.append("".join(text for _, text in tokens))
+        return tokens
+
+    monkeypatch.setattr(InquirerControl, "_get_choice_tokens", spy)
+    return renders
+
+
+def test_auto_refresh_updates_the_list_without_the_r_key(monkeypatch):
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
+    initial = [PortRow(port=3000, pids={111}, names={"node"})]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.6)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=lambda show_paths: fresh)
+
+    _check(
+        any("8080" in render for render in renders),
+        f"expected the new port to appear on its own, got: {renders[-1]!r}",
+    )
+
+
+def test_auto_refresh_is_paused_while_rows_are_marked(monkeypatch):
+    """Values keep ticking, but the rows must not move under a deliberate selection."""
+    # interval long enough that the mark is in place before the first tick
+    monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.2)
+    initial = [PortRow(port=3000, pids={111}, names={"node"}, cpu=1.0)]
+    fresh = [PortRow(port=8080, pids={222}, names={"python"})]
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            time.sleep(0.05)
+            pipe.send_text(" ")   # mark the row before any tick fires
+            time.sleep(0.75)
+            pipe.send_text("q")
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=lambda show_paths: fresh, refresh_cpu=lambda: {111: 42.0})
+
+    last = renders[-1]
+    _check("3000" in last, f"expected the marked row kept, got: {last!r}")
+    _check("8080" not in last, f"expected no row churn while marked, got: {last!r}")
+    _check("42.0%" in last, f"expected the CPU to keep updating, got: {last!r}")
+
+
+def test_r_refreshes_the_list_in_place(monkeypatch):
+    """A port that appeared shows up, a port that vanished goes, without leaving the picker."""
+    rows = [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=8080, pids={222}, names={"python"}),
+    ]
+    refreshed = [
+        PortRow(port=8080, pids={222}, names={"python"}),   # survived
+        PortRow(port=9999, pids={333}, names={"newproc"}),  # appeared
+    ]
+
+    _, choices = _drive_select_row(monkeypatch, "rq", rows, rescan=lambda show_paths: refreshed)
+
+    titles = " | ".join(_title(choice) for choice in _rows_of(choices))
+    _check("3000" not in titles, f"expected the vanished port gone, got: {titles!r}")
+    _check("8080" in titles, f"expected the surviving port kept, got: {titles!r}")
+    _check("9999" in titles, f"expected the new port to appear, got: {titles!r}")
+
+
+def test_r_keeps_the_pointer_on_the_same_port(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"a"}),
+        PortRow(port=8080, pids={222}, names={"b"}),
+    ]
+    refreshed = [
+        PortRow(port=1111, pids={333}, names={"new"}),  # appears ahead of the pointed row
+        PortRow(port=8080, pids={222}, names={"b"}),
+    ]
+
+    result, _ = _drive_select_row(
+        monkeypatch, "\x0er\r", rows, rescan=lambda show_paths: refreshed
+    )
+
+    # down -> 8080, refresh, Enter: the pointer must still be on 8080 even though 1111 sorts first
+    _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
+
+
+def test_rescan_is_asked_for_the_columns_currently_shown(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"a"}, paths={r"C:\a.exe"})]
+    asked = []
+
+    def rescan(show_paths):
+        asked.append(show_paths)
+        return rows
+
+    # r with paths off, then p turns them on, then r again, then quit
+    _drive_select_row(monkeypatch, "rprq", rows, rescan=rescan)
+
+    _check(asked == [False, True, True], f"expected [False, True, True], got: {asked!r}")
+
+
+def test_r_drops_a_mark_whose_port_stops_listening(monkeypatch):
+    """A mark must not silently re-arm if that port later comes back under another process."""
+    rows = [
+        PortRow(port=3000, pids={111}, names={"a"}),
+        PortRow(port=8080, pids={222}, names={"b"}),
+    ]
+    scans = [
+        [PortRow(port=8080, pids={222}, names={"b"})],                    # 3000 goes away
+        [PortRow(port=3000, pids={999}, names={"imposter"}),              # ...and comes back
+         PortRow(port=8080, pids={222}, names={"b"})],
+    ]
+
+    def rescan(show_paths):
+        return scans.pop(0) if scans else rows
+
+    result, choices = _drive_select_row(monkeypatch, " rr\r", rows, rescan=rescan)
+
+    _check(
+        all(not _title(choice).startswith("[x] ") for choice in _rows_of(choices)),
+        f"expected the stale mark dropped, got: {[_title(c) for c in _rows_of(choices)]!r}",
+    )
+    _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
 
 
 def test_group_by_process_collapses_one_process_holding_many_ports():
@@ -1077,7 +1209,7 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
 
     picks = {"n": 0}
 
-    def fake_select(rows, refresh_rows=None, refresh_cpu=None):
+    def fake_select(rows, rescan=None, refresh_cpu=None):
         picks["n"] += 1
         return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
 
@@ -1148,7 +1280,7 @@ def test_mark_survives_a_path_toggle(monkeypatch):
         PortRow(port=8080, pids={2}, names={"b"}, paths={r"C:\b.exe"}),
     ]
 
-    _, choices = _drive_select_row(monkeypatch, " p\r", rows, refresh_rows=lambda: rows)
+    _, choices = _drive_select_row(monkeypatch, " p\r", rows, rescan=lambda show_paths: rows)
 
     body = _rows_of(choices)
     _check(_title(body[0]).startswith("[x] "), f"expected the mark kept, got: {_title(body[0])!r}")
