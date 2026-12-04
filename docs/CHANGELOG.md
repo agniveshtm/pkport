@@ -7,35 +7,28 @@ and `pkport.exe`.
 
 ## [Unreleased]
 
+## [0.5.0]
+
 ### Added
 
-- Header row above the port list, in both the interactive picker and `pkport -l`.
-- `PROCESS` is followed by a `USER` column showing the process owner.
-- `CPU` column showing the primary per-process CPU percentage, right-aligned, summed
-  across the PIDs sharing a port.
-- The header grows with the `PATH` column when `p` is pressed.
 - `pkport --version` reports the installed version, read from package metadata so
   `pyproject.toml` stays the single source of truth. The standalone `.exe` bundles that
   metadata, so it no longer says `unknown`.
+- The built `pkport.exe` carries the project icon instead of PyInstaller's default, and the
+  README shows the logo.
 - The picker now refreshes itself every couple of seconds, so a port that appeared or died
   while the list was open shows up without relaunching. `r` forces an immediate refresh, and
   the timer pauses while rows are marked so nothing moves under a selection.
 - Multi-select in the picker: `space` marks rows and `Enter` kills the whole marked set after a
   single confirmation, so clearing five servers is one pass instead of five. A batch is
-  all-or-nothing — if any selected row turns out to be a protected or unverifiable process,
-  nothing is terminated.
+  all-or-nothing — every row's identity is revalidated before the first kill, and if any
+  selected row is a protected or unverifiable process, nothing is terminated.
 - A grouped view in the picker: `g` collapses ports held by the same process into one row,
   listing its ports (shortened to a count when they do not fit the column) and showing the
   process's CPU once rather than once per port.
 
 ### Changed
 
-- The header and every row now render from one column spec, so they can no longer drift
-  apart.
-- Values the OS refuses to report (`AccessDenied`, `NoSuchProcess`) render as `?` in their
-  own column instead of dropping the row.
-- A full scan is slower by roughly the CPU sampling interval plus two `cpu_times()` reads
-  per process (~0.7s for 34 processes on a Windows machine with EDR active).
 - The picker's `CPU` column now refreshes every 2 seconds while the list is open, and each
   refreshed value is an average over that interval rather than a single 100ms slice —
   steadier, and closer to what `top` reports. The first render after a scan still reflects
@@ -45,7 +38,6 @@ and `pkport.exe`.
 
 ### Fixed
 
-- `pkport -l` no longer builds its header from separate hardcoded strings.
 - `pkport -k` now exits non-zero when nothing was killed (`0` killed, `1` nothing to kill,
   `2` found but blocked), so scripts can branch on the outcome instead of parsing prose.
 - A process that survives `terminate()` past the grace period is reported as still running
@@ -54,6 +46,31 @@ and `pkport.exe`.
   as warnings.
 - The interactive picker no longer crashes when no listening port can be attributed to a
   process; it falls back to the plain table with an explanation.
+- If automatic refresh fails three times in a row the timer stops and the header says so,
+  rather than retrying silently forever. `r` still refreshes by hand.
+
+## [0.4.0] — 2026-11-28
+
+### Added
+
+- Header row above the port list, in both the interactive picker and `pkport -l`.
+- `PROCESS` is followed by a `USER` column showing the process owner.
+- `CPU` column showing the primary per-process CPU percentage, right-aligned, summed
+  across the PIDs sharing a port.
+- The header grows with the `PATH` column when `p` is pressed.
+
+### Changed
+
+- The header and every row now render from one column spec, so they can no longer drift
+  apart.
+- Values the OS refuses to report (`AccessDenied`, `NoSuchProcess`) render as `?` in their
+  own column instead of dropping the row.
+- A full scan is slower by roughly the CPU sampling interval plus two `cpu_times()` reads
+  per process (~0.7s for 34 processes on a Windows machine with EDR active).
+
+### Fixed
+
+- `pkport -l` no longer builds its header from separate hardcoded strings.
 
 ## [0.3.0] — 2026-08-07
 
@@ -112,7 +129,9 @@ and `pkport.exe`.
   (PyInstaller, UPX disabled).
 - `README.md` with install paths for `uv tool`, `pipx`, `pip`, wheel, and `.exe`.
 
-[Unreleased]: https://github.com/agniveshtm/pkport/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/agniveshtm/pkport/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/agniveshtm/pkport/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/agniveshtm/pkport/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/agniveshtm/pkport/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/agniveshtm/pkport/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/agniveshtm/pkport/releases/tag/v0.1.0
