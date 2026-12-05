@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
       - run: uv python install 3.12
-      - run: uv sync
+      - run: uv sync --locked
       - run: uv run pytest tests/
 
   build-package:
@@ -35,7 +35,11 @@ jobs:
             echo "Tag version '$tag_version' does not match pyproject.toml version '$pyproject_version'"
             exit 1
           fi
-      - run: uv build
+      # --locked fails the release when uv.lock is not a fixed point for this uv, instead of
+      # re-resolving silently. --no-build-isolation builds with the uv_build pinned in
+      # [build-system] and locked in the dev group, so the backend cannot float here.
+      - run: uv sync --locked
+      - run: uv build --no-build-isolation
       - name: Upload package to GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
@@ -55,7 +59,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86
       - run: uv python install 3.12
-      - run: uv sync
+      - run: uv sync --locked
       - run: uv run pyinstaller pkport.spec
       - name: Smoke test the built executable
         run: |

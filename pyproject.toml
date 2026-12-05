@@ -17,8 +17,11 @@ pkport = "pkport.main:main"
 dev = [
     "pyinstaller>=6.21.0",
     "pytest>=8.0.0",
+    # locked here as well as pinned in [build-system] so the backend that builds the
+    # published wheel is the one uv.lock records, and --no-build-isolation can find it
+    "uv_build==0.11.33",
 ]
 
 [build-system]
-requires = ["uv_build>=0.11.28,<0.12.0"]
+requires = ["uv_build==0.11.33"]
 build-backend = "uv_build"
