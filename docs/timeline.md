@@ -191,3 +191,11 @@
   re-derives the process from a scan-time PID and revalidates protection only, never
   identity; and peer-set Linux process names reach the terminal unencoded through five
   `click.echo` sites.
+- Applied the CodeAnt finding on PR #40. Pinning the backend was not sufficient by itself:
+  `uv sync` builds the root project through that same build isolation, so the sync that
+  installed the pinned backend was itself resolving it from `[build-system].requires`, outside
+  `uv.lock` — the write-scoped job could execute a backend the lock did not vouch for. Every
+  job now syncs twice: `--no-install-project` first, to install the locked set while building
+  nothing, then `--no-build-isolation` to build the project against the backend the lock
+  hash-pins. Checked from a clean project environment that both steps succeed and that the
+  wheel and sdist are produced by the locked backend.

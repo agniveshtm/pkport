@@ -268,6 +268,15 @@ rewrite and the revision went to 5 on its own. The lesson is general: a lock tha
 consistently can still have been written by the wrong tool, and the way to notice is to compare
 it against a ref, not to re-run the resolver.
 
+Review refinement: pinning the backend and passing `--no-build-isolation` to `uv build` was
+not enough on its own. `uv sync` also builds the root project, and it does so through that
+same build isolation — so the very sync that installed the pinned backend was itself resolving
+it from `[build-system].requires`, outside `uv.lock`. Each job now syncs twice: once with
+`--no-install-project` to install the locked set while building nothing, then again with
+`--no-build-isolation` to build the project against the backend `uv.lock` hash-pins. Verified
+from a clean project environment: both steps succeed and the wheel and sdist come out of the
+locked backend.
+
 What this does not fix: which uv release the SHA-pinned `setup-uv` action provisions is not
 visible in this repository, so the interaction between `--locked` and the release runner's uv
 version remains an owner-observed question. `--locked` is what makes that question fail loudly
