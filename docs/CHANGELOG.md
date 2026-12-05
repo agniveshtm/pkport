@@ -7,6 +7,12 @@ and `pkport.exe`.
 
 ## [Unreleased]
 
+### Changed
+
+- The wheel and the `.exe` are built from a locked dependency set and a pinned build backend,
+  so a release cannot pick up a newer build backend or a re-resolved dependency set than the
+  one that was reviewed.
+
 ## [0.5.0]
 
 ### Added

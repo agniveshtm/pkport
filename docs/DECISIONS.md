@@ -239,3 +239,45 @@
   unbounded swallow hides a persistent fault behind a list that merely looks stale. Failures
   are now counted in `_record_refresh_failure()`: three consecutive failures stop the timer and
   flag the header, `r` still refreshes by hand, and no `continue` sits inside a `try`.
+
+## 2026-12-05 — The published artifacts are built from a locked set and a pinned backend
+
+The security audit of v0.5.0 found that the one build input with no lock entry was the build
+backend itself. `[build-system].requires` asked for `uv_build>=0.11.28,<0.12.0`, a range, and
+`uv.lock` held no entry for it at all — so `uv build` resolved and executed a backend fetched
+from PyPI at release time, inside a job holding `contents: write`, and its output is the wheel
+people install. A range there is not a reproducibility nicety: it means the code that assembles
+the artifact can change without a commit to this repository.
+
+The backend is now pinned exactly (`uv_build==0.11.33`) and listed in the locked `dev` group,
+so it appears in `uv.lock` with an sdist and per-wheel `sha256` like any other dependency, and
+`uv build --no-build-isolation` uses that one instead of fetching another. Pinning alone would
+have been half the fix: the pin says what to fetch, the lock entry plus `--no-build-isolation`
+is what makes the build use what was reviewed.
+
+Alongside it, every `uv sync` in both workflows now passes `--locked`. `uv build` and
+`uv sync` re-resolve by default, and in the release jobs that turns an out-of-date lock into a
+silent change of inputs rather than a failed build. A release should not be able to succeed
+while the lock disagrees with the code that shipped it.
+
+Worth recording because it was nearly missed: `uv.lock` had gone *backwards*, from
+`revision = 5` at the prior audit's ref (`81421f0`) to `revision = 3` from v0.4.0 onward. A
+plain `uv lock` is a no-op at `revision = 3` — the installed uv preserves it when nothing else
+changes — so re-locking would not have revealed it. Adding the `uv_build` entry forced a
+rewrite and the revision went to 5 on its own. The lesson is general: a lock that reads
+consistently can still have been written by the wrong tool, and the way to notice is to compare
+it against a ref, not to re-run the resolver.
+
+Review refinement: pinning the backend and passing `--no-build-isolation` to `uv build` was
+not enough on its own. `uv sync` also builds the root project, and it does so through that
+same build isolation — so the very sync that installed the pinned backend was itself resolving
+it from `[build-system].requires`, outside `uv.lock`. Each job now syncs twice: once with
+`--no-install-project` to install the locked set while building nothing, then again with
+`--no-build-isolation` to build the project against the backend `uv.lock` hash-pins. Verified
+from a clean project environment: both steps succeed and the wheel and sdist come out of the
+locked backend.
+
+What this does not fix: which uv release the SHA-pinned `setup-uv` action provisions is not
+visible in this repository, so the interaction between `--locked` and the release runner's uv
+version remains an owner-observed question. `--locked` is what makes that question fail loudly
+instead of silently.

@@ -158,3 +158,44 @@
 - Fixed the Codacy finding on PR #38 (*Try, Except, Continue*): the refresher's
   `except Exception: continue` is gone. Failures are counted by `_record_refresh_failure()`,
   three in a row stop the timer and flag the header with the manual `r` fallback named.
+
+## 2026-12-05
+
+- Ran a full security audit of v0.5.0 (`060314b`) with the `security-audit` skill. No target
+  code was executed — no OS-enforced sandbox was available — so nothing could be *confirmed*;
+  two leads came back `needs_validation` and two candidates were rejected by independent
+  verification. Artifacts live outside the repo, in
+  `~/security-audit-skill/pkport/run-2/`; the repository was not modified by the audit.
+- Fixed the two build-chain findings it surfaced. `[build-system].requires` pinned
+  `uv_build>=0.11.28,<0.12.0`, a version range holding no lock entry, so `uv build` resolved
+  the backend that produces the published wheel from PyPI at release time inside a
+  `contents: write` job — it was floating to `0.11.33` today. The backend is now pinned
+  exactly and also listed in the locked `dev` group, so `uv.lock` records it with an sdist
+  and per-wheel `sha256` like any other dependency.
+- `uv.lock` had gone backwards: `revision = 5` at the prior audit's ref (`81421f0`,
+  2026-11-01) and `revision = 3` from v0.4.0 onward, i.e. it had last been written by an
+  older uv than the one that produced the reviewed revision. Adding `uv_build` to the lock
+  forced a rewrite and it is `revision = 5` again. Confirmed by `git show 81421f0:uv.lock`,
+  not by recall — the earlier note that it was a downgrade was right, and a plain
+  `uv lock` is a no-op at `revision = 3`, so re-locking alone would not have shown it.
+- Added `--locked` to every `uv sync` in both workflows and `uv build --no-build-isolation`
+  in `build-package`, with a `uv sync --locked` there so the pinned backend is installed.
+  The point is not tidiness: without `--locked` an out-of-date lock is silently re-resolved
+  in the write-scoped job and the release is built from inputs no commit recorded.
+- Verified the artifact path end to end on this machine: `uv sync --locked` resolves 20
+  packages, `uv build --no-build-isolation` produces the sdist and then the wheel *from* that
+  sdist exactly as CI does, `uv lock --check` exits 0, and the suite is still 90 passed with
+  pyright clean.
+- The audit also produced two runtime leads I did not touch, because neither is a fix that
+  can be called correct without the runtime observation the audit could not make: `kill_row`
+  re-derives the process from a scan-time PID and revalidates protection only, never
+  identity; and peer-set Linux process names reach the terminal unencoded through five
+  `click.echo` sites.
+- Applied the CodeAnt finding on PR #40. Pinning the backend was not sufficient by itself:
+  `uv sync` builds the root project through that same build isolation, so the sync that
+  installed the pinned backend was itself resolving it from `[build-system].requires`, outside
+  `uv.lock` — the write-scoped job could execute a backend the lock did not vouch for. Every
+  job now syncs twice: `--no-install-project` first, to install the locked set while building
+  nothing, then `--no-build-isolation` to build the project against the backend the lock
+  hash-pins. Checked from a clean project environment that both steps succeed and that the
+  wheel and sdist are produced by the locked backend.
