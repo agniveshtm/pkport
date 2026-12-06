@@ -1,3 +1,4 @@
+import subprocess
 import sys
 import threading
 import time
@@ -19,13 +20,16 @@ from pkport.main import (
     EXIT_NOTHING,
     EXIT_OK,
     CUSTOM_PORT_REQUEST,
+    DOCKER_CACHE_TTL,
     KillResult,
     PortRow,
     ProcessRow,
     ProcCache,
     _sample_cpu,
     _version,
+    annotate_containers,
     apply_cpu_update,
+    docker_containers,
     collect_listening_ports,
     group_by_process,
     format_header,
@@ -33,6 +37,8 @@ from pkport.main import (
     interactive_tui,
     _install_refresh,
     _record_refresh_failure,
+    _parse_docker_ps,
+    _published_ports,
     is_system_process,
     kill_row,
     kill_rows,
@@ -40,6 +46,7 @@ from pkport.main import (
     row_ports,
     main,
     resolve_port,
+    scan_ports,
     select_row,
     validate_port,
     STYLE,
@@ -51,6 +58,16 @@ from pkport.ui import HINT
 def _no_cpu_wait(monkeypatch):
     """The CPU column needs a real interval; tests don't have to pay it."""
     monkeypatch.setattr("pkport.main.CPU_SAMPLE_INTERVAL", 0)
+
+
+@pytest.fixture(autouse=True)
+def _reset_container_cache():
+    """The port->container map is process-wide; a stale one would leak between tests."""
+    import pkport.main as module
+
+    module._CONTAINER_CACHE = None
+    yield
+    module._CONTAINER_CACHE = None
 
 
 def _conn(port, pid, status=None):
@@ -1564,3 +1581,147 @@ def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
     if not picked or not isinstance(picked[0], ProcessRow):
         raise AssertionError(f"expected a ProcessRow pick, got: {picked!r}")
     _check(picked[0].ports == {3000, 3001}, f"expected both ports on the pick, got: {picked[0].ports!r}")
+
+
+def _docker_run(monkeypatch, *, stdout="", returncode=0, raises=None):
+    """Point the Docker probe at a canned answer and record every invocation."""
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if raises is not None:
+            raise raises
+        return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("pkport.main.shutil.which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr("pkport.main.subprocess.run", fake_run)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        ("0.0.0.0:5432->5432/tcp", {5432}),
+        ("[::]:5432->5432/tcp", {5432}),
+        # the host port is the left-hand side, not the container port
+        ("0.0.0.0:80->8080/tcp", {80}),
+        ("0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp", {5432}),
+        ("0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp", {80, 443}),
+        ("8000-8010->8000-8010/tcp", set(range(8000, 8011))),
+        ("", set()),
+        ("5432/tcp", set()),  # exposed, never published
+        ("0.0.0.0:5432->5432/udp", set()),  # a tcp scan can't own a udp mapping
+        ("0.0.0.0:abc->abc/tcp", set()),
+        ("8000-7999->8000-7999/tcp", set()),  # inverted range
+    ],
+)
+def test_published_ports_parses_a_docker_port_field(field, expected):
+    got = _published_ports(field)
+    _check(got == expected, f"{field!r} -> {got!r}, expected {expected!r}")
+
+
+def test_parse_docker_ps_maps_host_ports_to_names():
+    stdout = "web\t0.0.0.0:3000->3000/tcp\n\ndb\t0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp\n"
+    mapping = _parse_docker_ps(stdout)
+    _check(mapping == {3000: "web", 5432: "db"}, f"unexpected mapping {mapping!r}")
+
+
+def test_parse_docker_ps_ignores_blank_and_nameless_lines():
+    mapping = _parse_docker_ps("\n\t0.0.0.0:80->80/tcp\n")
+    _check(mapping == {}, f"expected no mapping, got {mapping!r}")
+
+
+def test_docker_containers_absent_cli_returns_empty(monkeypatch):
+    monkeypatch.setattr("pkport.main.shutil.which", lambda name: None)
+    _check(docker_containers() == {}, "expected {} when the docker CLI is absent")
+
+
+def test_docker_containers_daemon_down_returns_empty(monkeypatch):
+    _docker_run(monkeypatch, returncode=1)
+    _check(docker_containers() == {}, "expected {} when the daemon is not running")
+
+
+def test_docker_containers_timeout_returns_empty(monkeypatch):
+    _docker_run(monkeypatch, raises=subprocess.TimeoutExpired("docker ps", 2))
+    _check(docker_containers() == {}, "expected {} on a timed-out query")
+
+
+def test_docker_containers_oserror_returns_empty(monkeypatch):
+    _docker_run(monkeypatch, raises=OSError("no such binary"))
+    _check(docker_containers() == {}, "expected {} when the probe cannot start")
+
+
+def test_docker_containers_caches_within_ttl(monkeypatch):
+    calls = _docker_run(monkeypatch, stdout="web\t0.0.0.0:3000->3000/tcp\n")
+    first = docker_containers()
+    second = docker_containers()
+    _check(first == second == {3000: "web"}, f"unexpected mapping {first!r}")
+    _check(len(calls) == 1, f"expected one docker call, got {len(calls)}")
+
+
+def test_docker_containers_caches_a_failure_too(monkeypatch):
+    """A stopped daemon must not be re-shelled on every 2s refresh tick."""
+    calls = _docker_run(monkeypatch, returncode=1)
+    docker_containers()
+    docker_containers()
+    _check(len(calls) == 1, f"expected the failure to be cached, got {len(calls)} calls")
+
+
+def test_docker_containers_refetches_when_cache_is_bypassed(monkeypatch):
+    calls = _docker_run(monkeypatch, stdout="web\t0.0.0.0:3000->3000/tcp\n")
+    docker_containers()
+    docker_containers(use_cache=False)
+    _check(len(calls) == 2, f"expected a second docker call, got {len(calls)}")
+    _check(DOCKER_CACHE_TTL > 0, "the container cache needs a positive TTL")
+
+
+def test_annotate_containers_does_not_ask_docker_without_a_proxy(monkeypatch):
+    calls = _docker_run(monkeypatch, stdout="web\t0.0.0.0:3000->3000/tcp\n")
+    rows = [PortRow(port=3000, pids={111}, names={"node"})]
+    annotate_containers(rows)
+    _check(calls == [], f"docker must not run for a plain process, got {calls!r}")
+    _check(rows[0].containers == set(), f"expected no container, got {rows[0].containers!r}")
+
+
+def test_annotate_containers_names_the_container(monkeypatch):
+    _docker_run(monkeypatch, stdout="web\t0.0.0.0:3000->3000/tcp\n")
+    rows = [PortRow(port=3000, pids={111}, names={"com.docker.backend"})]
+    annotate_containers(rows)
+    _check(rows[0].containers == {"web"}, f"expected web, got {rows[0].containers!r}")
+
+
+def test_annotate_containers_leaves_unmapped_ports_alone(monkeypatch):
+    _docker_run(monkeypatch, stdout="web\t0.0.0.0:3000->3000/tcp\n")
+    rows = [PortRow(port=9999, pids={111}, names={"docker-proxy"})]
+    annotate_containers(rows)
+    _check(rows[0].containers == set(), f"expected nothing, got {rows[0].containers!r}")
+
+
+def test_scan_ports_annotates_whatever_the_scan_produced(monkeypatch):
+    produced = [PortRow(port=3000, pids={111}, names={"com.docker.backend"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **kwargs: produced)
+    _docker_run(monkeypatch, stdout="web\t0.0.0.0:3000->3000/tcp\n")
+    rows = scan_ports()
+    _check(rows is produced, "expected the scan result to be returned as-is")
+    _check(produced[0].containers == {"web"}, f"expected web, got {produced[0].containers!r}")
+
+
+def test_format_row_shows_the_container_beside_the_process():
+    row = PortRow(port=3000, pids={111}, names={"com.docker.backend"}, containers={"web"})
+    line = format_row(row)
+    _check("com.docker.backend (web)" in line, f"expected the container annotation, got: {line!r}")
+
+
+def test_format_row_without_a_container_is_unchanged():
+    line = format_row(PortRow(port=3000, pids={111}, names={"node"}))
+    _check("node" in line and "(" not in line, f"expected no annotation, got: {line!r}")
+
+
+def test_group_by_process_carries_the_container():
+    rows = [
+        PortRow(port=3000, pids={111}, names={"com.docker.backend"}, containers={"web"}),
+        PortRow(port=3001, pids={111}, names={"com.docker.backend"}, containers={"web"}),
+    ]
+    groups = group_by_process(rows)
+    _check(len(groups) == 1, f"expected one group, got {len(groups)}")
+    _check(groups[0].containers == {"web"}, f"expected web, got {groups[0].containers!r}")

@@ -7,6 +7,13 @@ and `pkport.exe`.
 
 ## [Unreleased]
 
+### Added
+
+- A container-published port shows the container's name beside the proxy process that owns it,
+  so a Docker dev server is identifiable instead of reading as `com.docker.backend`. Resolved
+  from the Docker CLI, which stays optional: absent or stopped, the output is unchanged and the
+  scan pays nothing.
+
 ### Changed
 
 - The wheel and the `.exe` are built from a locked dependency set and a pinned build backend,

@@ -199,3 +199,14 @@
   nothing, then `--no-build-isolation` to build the project against the backend the lock
   hash-pins. Checked from a clean project environment that both steps succeed and that the
   wheel and sdist are produced by the locked backend.
+- Implemented #23: a container-published port now shows the container's name beside the proxy
+  process that owns it, so `com.docker.backend` on 5432 reads as `postgres-dev`. The lookup
+  shells out to `docker ps`, so it is gated — only run when a listener's name matches a known
+  Docker proxy, outside the `ProcCache` lock, with a ten-second cache of both results and
+  failures. Every failure mode returns an empty map rather than failing the scan.
+- Verified the degradation path live rather than only mocked: Docker's CLI is installed on this
+  machine but its daemon is stopped, and `docker_containers()` returns `{}` in 255 ms with no
+  exception, while a full `scan_ports()` over 45 real listeners still completes in 376 ms. The
+  "with Docker running" half of the issue's acceptance criteria is covered by unit tests against
+  the documented `docker ps` output shape, not by a real container, because no daemon was
+  available to start one.

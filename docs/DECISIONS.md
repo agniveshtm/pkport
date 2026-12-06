@@ -281,3 +281,32 @@ What this does not fix: which uv release the SHA-pinned `setup-uv` action provis
 visible in this repository, so the interaction between `--locked` and the release runner's uv
 version remains an owner-observed question. `--locked` is what makes that question fail loudly
 instead of silently.
+
+## 2026-12-05 — A container's name annotates the row, and Docker is asked only when it can help
+
+A container publishes its port through a proxy process — `com.docker.backend` on macOS and
+Windows, `docker-proxy` on Linux — so psutil reports the proxy and the row says nothing about
+what is actually listening. The container name is the useful answer and it exists only outside
+psutil, in Docker's own state.
+
+Three choices worth recording.
+
+The name annotates the process cell instead of getting a column. A `CONTAINER` column would
+widen every row for everyone, including the majority of runs with no container involved, and it
+would add a sixth entry to a column spec that every render function reads. `node (myapp)` in the
+cell already answers "which process", which is where the operator is looking anyway.
+
+Docker is asked only when a listener's name matches a known proxy. That gate is the issue's
+"no latency penalty when the signal is absent" constraint, and it is why annotation is a
+separate step after the scan rather than part of it: when Docker is not involved the whole step
+is one set intersection per row. It also runs outside `ProcCache.lock`, because a subprocess
+held under that lock would block the picker's CPU tick for the query's duration.
+
+Both the result and the failure are cached for ten seconds. `docker ps` measured ~212 ms cold
+here and the picker rescans every two seconds, so without a cache a stopped daemon would be
+re-launched on every tick. Caching the empty answer is the point: "no daemon" will not change
+within ten seconds, and retrying it is pure cost.
+
+Every failure mode — no CLI, no daemon, no permission, the two-second timeout — collapses to an
+empty mapping and the scan carries on. A dev-server tool that refuses to list ports because a
+container runtime is unhappy has the priorities backwards.

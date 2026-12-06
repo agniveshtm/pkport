@@ -14,7 +14,7 @@ src/pkport/
 
 | File | Responsibility |
 |---|---|
-| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
+| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan; `scan_ports()` + `annotate_containers()` container annotation; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
 | `src/pkport/ui.py` | `LOGO` banner, `HINT` key help, `STYLE` questionary theme, `print_banner()`, `print_cancelled()` |
 | `tests/test_main.py` | Unit + CLI + headless-TUI tests; `psutil` is always mocked |
 | `pkport.spec` | PyInstaller one-file build (`upx=False`) |
@@ -46,7 +46,9 @@ port.
 ## Data flow
 
 One scan feeds both the picker and the table; the kill stage is reached only after a row is
-chosen and the guardrail has cleared it.
+chosen and the guardrail has cleared it. A scan also annotates container-published ports, but
+only asks Docker when a listener actually looks like a container proxy — the lookup is optional
+and can never fail the scan.
 
 ```mermaid
 flowchart TD
@@ -55,7 +57,10 @@ flowchart TD
     group --> procs["one psutil.Process per PID, from a ProcCache kept across scans"]
     procs --> cpu["CPU pass: prime unseen PIDs, sleep only if any were primed, then sample"]
     cpu --> agg["row.cpu = sum of readable samples, else None"]
-    agg --> render["COLUMNS spec then format_header() / format_row()"]
+    agg --> docker{"any row held by a container proxy?"}
+    docker -->|no| render["COLUMNS spec then format_header() / format_row()"]
+    docker -->|yes| containers["docker ps -> port : container name, cached for a few ticks"]
+    containers --> render
     render --> tuichoice["TUI choice titles"]
     render --> plaintable["plain table for -l"]
     tuichoice --> pick["row picked from the list"]
