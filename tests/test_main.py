@@ -1,4 +1,5 @@
-import subprocess
+# only to name TimeoutExpired; no process is ever started here
+import subprocess  # nosec B404
 import sys
 import threading
 import time

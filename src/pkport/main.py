@@ -1,5 +1,6 @@
 import shutil
-import subprocess
+# bandit flags any subprocess import; the one call below has a fixed argv and no shell
+import subprocess  # nosec B404
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -374,15 +375,17 @@ def _parse_docker_ps(stdout: str) -> dict[int, str]:
 
 
 def _query_docker() -> dict[int, str]:
-    if shutil.which("docker") is None:
+    docker = shutil.which("docker")
+    if docker is None:
         return {}
     # without this a Windows run would flash a console window on every refresh tick
     creationflags = 0
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        completed = subprocess.run(
-            ["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"],
+        # the argv is a fixed list, there is no shell, and no caller input reaches it
+        completed = subprocess.run(  # nosec B603
+            [docker, "ps", "--format", "{{.Names}}\t{{.Ports}}"],
             capture_output=True,
             text=True,
             timeout=DOCKER_QUERY_TIMEOUT,
