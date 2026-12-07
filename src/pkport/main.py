@@ -375,17 +375,18 @@ def _parse_docker_ps(stdout: str) -> dict[int, str]:
 
 
 def _query_docker() -> dict[int, str]:
-    docker = shutil.which("docker")
-    if docker is None:
+    if shutil.which("docker") is None:
         return {}
     # without this a Windows run would flash a console window on every refresh tick
     creationflags = 0
     if sys.platform == "win32":
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        # the argv is a fixed list, there is no shell, and no caller input reaches it
-        completed = subprocess.run(  # nosec B603
-            [docker, "ps", "--format", "{{.Names}}\t{{.Ports}}"],
+        # The argv stays a literal so the command is statically inspectable, there is no
+        # shell, and nothing in pkport mutates PATH, so resolving "docker" here and again
+        # in the spawn cannot disagree.
+        completed = subprocess.run(  # nosec B603 B607
+            ["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"],
             capture_output=True,
             text=True,
             timeout=DOCKER_QUERY_TIMEOUT,
