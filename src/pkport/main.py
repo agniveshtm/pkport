@@ -1,9 +1,12 @@
+import shutil
+# bandit flags any subprocess import; the one call below has a fixed argv and no shell
+import subprocess  # nosec B404
 import sys
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib import metadata
-from time import sleep
+from time import monotonic, sleep
 from typing import TypeVar, cast
 import click
 import psutil
@@ -21,6 +24,7 @@ class PortRow:
     names: set[str] = field(default_factory=set)
     paths: set[str] = field(default_factory=set)
     users: set[str] = field(default_factory=set)
+    containers: set[str] = field(default_factory=set)  # containers publishing this port
     cpu: float | None = None  # summed over the row's pids; None when it can't be read
 
 
@@ -33,6 +37,7 @@ class ProcessRow:
     names: set[str] = field(default_factory=set)
     paths: set[str] = field(default_factory=set)
     users: set[str] = field(default_factory=set)
+    containers: set[str] = field(default_factory=set)
     cpu: float | None = None
 
 
@@ -70,6 +75,7 @@ def group_by_process(rows: list[PortRow]) -> list[ProcessRow]:
         group.names.update(row.names)
         group.paths.update(row.paths)
         group.users.update(row.users)
+        group.containers.update(row.containers)
         if row.cpu is not None:
             # every row in a group came from the same pid set, so they all carry the
             # same total; adding them would multiply it by the number of ports
@@ -142,6 +148,23 @@ SYSTEM_PROCESS_NAMES = {
 # Windows reserves low PIDs for kernel/system processes (e.g. "System" is PID 4);
 # on Unix even PID 1 can be an ordinary process, so names carry that role there.
 SYSTEM_PID_THRESHOLD = 5
+
+# Processes that front a container's published port. psutil reports the proxy, not the
+# workload, so the useful answer — which container — has to come from Docker itself.
+DOCKER_PROXY_NAMES = {
+    "com.docker.backend",  # Docker Desktop on macOS and Windows
+    "com.docker.vpnkit",  # Docker Desktop networking
+    "vpnkit",
+    "docker-proxy",  # Linux
+    "dockerd",  # some drivers publish from the daemon itself
+}
+
+# `docker ps` costs ~200ms cold and the picker rescans every 2s, so a container set is
+# reused across a few ticks; a container appearing or leaving rarely matters between them.
+DOCKER_CACHE_TTL = 10.0
+
+# A wedged daemon must not stall a scan, so the query is abandoned rather than awaited.
+DOCKER_QUERY_TIMEOUT = 2.0
 
 
 def _low_pid_is_system(pid: int) -> bool:
@@ -311,6 +334,122 @@ def collect_listening_ports(
         return [rows[port] for port in sorted(rows)]
 
 
+def _published_ports(ports_field: str) -> set[int]:
+    """Host ports from one container's `docker ps` Ports field.
+
+    Shaped like `0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp`, with ranges written as
+    `8000-8010->8000-8010/tcp`. An entry with no `->` is exposed but never published, and
+    a `/udp` mapping cannot appear here because the scan only reads tcp.
+    """
+    found: set[int] = set()
+    for entry in ports_field.split(","):
+        if "->" not in entry:
+            continue
+        published, _, container_side = entry.partition("->")
+        if not container_side.strip().endswith("/tcp"):
+            continue
+        host = published.strip().rsplit(":", 1)[-1]  # drops the 0.0.0.0 / [::] prefix
+        first, _, last = host.partition("-")
+        try:
+            start = int(first)
+            end = int(last) if last else start
+        except ValueError:
+            continue
+        if end < start or end - start > 65535:
+            continue
+        found.update(range(start, end + 1))
+    return found
+
+
+def _parse_docker_ps(stdout: str) -> dict[int, str]:
+    """Host port -> container name, from `docker ps` names-and-ports output."""
+    mapping: dict[int, str] = {}
+    for line in stdout.splitlines():
+        name, _, ports_field = line.partition("\t")
+        name = name.strip()
+        if not name:
+            continue
+        for port in _published_ports(ports_field):
+            mapping.setdefault(port, name)  # two containers cannot share a host port
+    return mapping
+
+
+def _query_docker() -> dict[int, str]:
+    if shutil.which("docker") is None:
+        return {}
+    # without this a Windows run would flash a console window on every refresh tick
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        # The argv stays a literal so the command is statically inspectable, there is no
+        # shell, and nothing in pkport mutates PATH, so resolving "docker" here and again
+        # in the spawn cannot disagree.
+        completed = subprocess.run(  # nosec B603 B607
+            ["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"],
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_QUERY_TIMEOUT,
+            check=False,
+            creationflags=creationflags,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if completed.returncode != 0:
+        # no daemon, no permission, or a broken install: say nothing and carry on
+        return {}
+    return _parse_docker_ps(completed.stdout)
+
+
+_CONTAINER_CACHE: tuple[float, dict[int, str]] | None = None
+
+
+def docker_containers(*, use_cache: bool = True) -> dict[int, str]:
+    """Host port -> container name, or {} when Docker cannot answer.
+
+    A dev tool must not fail because a container runtime is absent, so every failure mode
+    here — no CLI, no daemon, no permission, a timeout — collapses to {}.
+    """
+    global _CONTAINER_CACHE
+    now = monotonic()
+    if use_cache and _CONTAINER_CACHE is not None:
+        cached_at, cached = _CONTAINER_CACHE
+        if now - cached_at < DOCKER_CACHE_TTL:
+            return cached
+    mapping = _query_docker()
+    _CONTAINER_CACHE = (now, mapping)
+    return mapping
+
+
+def annotate_containers(rows: list[PortRow]) -> None:
+    """Name the container behind any Docker-proxied row.
+
+    Docker is only asked when a listener actually looks like a container proxy: when the
+    signal is absent this has to cost nothing, which is why it is a separate step rather
+    than part of the scan itself.
+    """
+    if not any({name.lower() for name in row.names} & DOCKER_PROXY_NAMES for row in rows):
+        return
+    mapping = docker_containers()
+    for row in rows:
+        name = mapping.get(row.port)
+        if name is not None:
+            row.containers.add(name)
+
+
+def scan_ports(
+    collect_paths: bool = False, cache: ProcCache | None = None
+) -> list[PortRow]:
+    """Scan the listening ports, then annotate the ones a container publishes.
+
+    The Docker step stays outside `ProcCache.lock` on purpose: it shells out, and holding
+    the cache lock across it would block the picker's CPU tick for the query's duration.
+    """
+    rows = collect_listening_ports(collect_paths=collect_paths, cache=cache)
+    annotate_containers(rows)
+    return rows
+
+
 @dataclass
 class KillResult:
     """Outcome of a kill attempt: the message to show, plus what actually happened."""
@@ -447,7 +586,9 @@ def _cells(row: Row, show_paths: bool) -> list[str]:
     pids = ", ".join(map(str, sorted(row.pids))) or "-"
     users = ", ".join(sorted(row.users)) or "?"
     names = ", ".join(sorted(row.names)) or "?"
-    name_cell = f"{names} ⚠" if is_system_process(row) else names
+    containers = ", ".join(sorted(row.containers))
+    label = f"{names} ({containers})" if containers else names
+    name_cell = f"{label} ⚠" if is_system_process(row) else label
     cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
     ports_width = _columns(show_paths, isinstance(row, ProcessRow))[0][1]
     cells = [_ports_cell(row, ports_width), pids, name_cell, users, cpu]
@@ -871,7 +1012,7 @@ def interactive_tui(subtitle: str) -> None:
     print_banner(subtitle)
     cache = ProcCache()
     while True:
-        rows = collect_listening_ports(cache=cache)
+        rows = scan_ports(cache=cache)
         if not rows:
             click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
             return
@@ -888,7 +1029,7 @@ def interactive_tui(subtitle: str) -> None:
             return
         picked = select_row(
             rows,
-            rescan=lambda show_paths: collect_listening_ports(
+            rescan=lambda show_paths: scan_ports(
                 collect_paths=show_paths, cache=cache
             ),
             # CPU-only: skips the per-process name/owner reads a full scan repeats
@@ -909,7 +1050,7 @@ def interactive_tui(subtitle: str) -> None:
                 continue
             # a `p` rescan inside the picker made the loop's rows stale, so look the
             # typed port up against a current scan instead of possibly-dead pids
-            rows = collect_listening_ports(cache=cache)
+            rows = scan_ports(cache=cache)
             row = resolve_port(rows, port)
             if row is None:
                 # resolve_port already printed the reason; keep it visible above the next list
@@ -943,7 +1084,7 @@ def interactive_tui(subtitle: str) -> None:
 
 
 def list_plain(show_paths: bool = False) -> None:
-    rows = collect_listening_ports(collect_paths=show_paths)
+    rows = scan_ports(collect_paths=show_paths)
     if not rows:
         click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
         return
@@ -961,7 +1102,7 @@ def run(subtitle: str) -> None:
 def kill_port_flow(port: int, assume_yes: bool) -> int:
     """Kill `port`; return the process exit code for the outcome."""
     print_banner(f"Kill process on port {port}")
-    row = resolve_port(collect_listening_ports(), port)
+    row = resolve_port(scan_ports(), port)
     if row is None:
         return EXIT_NOTHING
     if is_system_process(row):
