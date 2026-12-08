@@ -1750,6 +1750,14 @@ def _fake_proc(*, cwd=None, exe=None):
     return Fake()
 
 
+def _project_fixture(tmp_path):
+    """Two listeners: pid 111 inside the project, pid 222 in somebody else's."""
+    return tmp_path.resolve(), [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=5432, pids={222}, names={"postgres"}),
+    ]
+
+
 def test_project_root_finds_the_repository_root(tmp_path):
     (tmp_path / ".git").mkdir()
     nested = tmp_path / "src" / "pkg"
@@ -1830,11 +1838,7 @@ def _run_project_listing(monkeypatch, root, rows, inside_pids=()):
 
 
 def test_list_plain_narrows_to_the_project(monkeypatch, tmp_path):
-    root = tmp_path.resolve()
-    rows = [
-        PortRow(port=3000, pids={111}, names={"node"}),
-        PortRow(port=5432, pids={222}, names={"postgres"}),
-    ]
+    root, rows = _project_fixture(tmp_path)
 
     body, _ = _run_project_listing(monkeypatch, root, rows, inside_pids={111})
 
@@ -1878,23 +1882,24 @@ def test_list_plain_has_no_marker_without_a_project(monkeypatch):
     )
 
 
+def _drive_project_picker(monkeypatch, root, rows):
+    """Press f then q in the picker; return the header title and the visible row titles."""
+    _, choices = _drive_select_row(monkeypatch, "fq", rows, project=root)
+    return _title(choices[0]), [_title(choice) for choice in _rows_of(choices)]
+
+
 def test_select_row_project_filter_narrows_the_list(monkeypatch, tmp_path):
-    root = tmp_path.resolve()
-    rows = [
-        PortRow(port=3000, pids={111}, names={"node"}),
-        PortRow(port=5432, pids={222}, names={"postgres"}),
-    ]
+    root, rows = _project_fixture(tmp_path)
     monkeypatch.setattr(
         "pkport.main.psutil.Process",
         lambda pid: _fake_proc(cwd=str(root) if pid == 111 else None),
     )
 
-    _, choices = _drive_select_row(monkeypatch, "fq", rows, project=root)
+    header, titles = _drive_project_picker(monkeypatch, root, rows)
 
-    body = _rows_of(choices)
-    _check(len(body) == 1, f"expected only the project's row, got {len(body)}")
-    _check("3000" in _title(body[0]), f"expected port 3000, got: {_title(body[0])!r}")
-    _check("[project]" in _title(choices[0]), f"expected the marker, got: {_title(choices[0])!r}")
+    _check(len(titles) == 1, f"expected only the project's row, got {len(titles)}")
+    _check("3000" in titles[0], f"expected port 3000, got: {titles[0]!r}")
+    _check("[project]" in header, f"expected the marker, got: {header!r}")
 
 
 def test_select_row_project_filter_fails_open(monkeypatch, tmp_path):
@@ -1904,14 +1909,10 @@ def test_select_row_project_filter_fails_open(monkeypatch, tmp_path):
         "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None)
     )
 
-    _, choices = _drive_select_row(monkeypatch, "fq", rows, project=root)
+    header, titles = _drive_project_picker(monkeypatch, root, rows)
 
-    body = _rows_of(choices)
-    _check(len(body) == 1, f"expected the row to survive the fallback, got {len(body)}")
-    _check(
-        "showing all" in _title(choices[0]),
-        f"expected the fallback note in the header, got: {_title(choices[0])!r}",
-    )
+    _check(len(titles) == 1, f"expected the row to survive the fallback, got {len(titles)}")
+    _check("showing all" in header, f"expected the fallback note in the header, got: {header!r}")
 
 
 def test_select_row_project_key_is_a_no_op_without_a_project(monkeypatch):
