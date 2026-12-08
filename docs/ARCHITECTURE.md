@@ -14,7 +14,7 @@ src/pkport/
 
 | File | Responsibility |
 |---|---|
-| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan; `scan_ports()` + `annotate_containers()` container annotation; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
+| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan; `scan_ports()` + `annotate_containers()` container annotation; `project_root()` / `in_project()` project filter; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
 | `src/pkport/ui.py` | `LOGO` banner, `HINT` key help, `STYLE` questionary theme, `print_banner()`, `print_cancelled()` |
 | `tests/test_main.py` | Unit + CLI + headless-TUI tests; `psutil` is always mocked |
 | `pkport.spec` | PyInstaller one-file build (`upx=False`) |

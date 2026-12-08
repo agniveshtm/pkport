@@ -33,10 +33,13 @@ from pkport.main import (
     docker_containers,
     collect_listening_ports,
     group_by_process,
+    in_project,
+    project_root,
     format_header,
     format_row,
     interactive_tui,
     _install_refresh,
+    _belongs_to_project,
     _record_refresh_failure,
     _parse_docker_ps,
     _published_ports,
@@ -479,7 +482,7 @@ def test_list_plain_header_matches_row_width(monkeypatch):
     _check(len(header) == len(row), f"header and row widths differ: {header!r} vs {row!r}")
 
 
-def _drive_select_row(monkeypatch, keys, rows, rescan=None):
+def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None):
     """Run the picker headlessly, feeding `keys`; return (result, live choices).
 
     The choices are read from the control after the run, because the `p` and `g`
@@ -500,7 +503,9 @@ def _drive_select_row(monkeypatch, keys, rows, rescan=None):
     monkeypatch.setattr("pkport.main.questionary.select", spy)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(keys)
-        result = select_row(rows, rescan=rescan or (lambda show_paths: rows))
+        result = select_row(
+            rows, rescan=rescan or (lambda show_paths: rows), project=project
+        )
     return result, captured["ic"].choices
 
 
@@ -1372,7 +1377,7 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
 
     picks = {"n": 0}
 
-    def fake_select(rows, rescan=None, refresh_cpu=None):
+    def fake_select(rows, rescan=None, refresh_cpu=None, project=None):
         picks["n"] += 1
         return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
 
@@ -1726,3 +1731,195 @@ def test_group_by_process_carries_the_container():
     groups = group_by_process(rows)
     _check(len(groups) == 1, f"expected one group, got {len(groups)}")
     _check(groups[0].containers == {"web"}, f"expected web, got {groups[0].containers!r}")
+
+
+def _fake_proc(*, cwd=None, exe=None):
+    """A process stand-in whose cwd()/exe() can be a value or a raised exception."""
+
+    class Fake:
+        def cwd(self):
+            if isinstance(cwd, Exception):
+                raise cwd
+            return cwd
+
+        def exe(self):
+            if isinstance(exe, Exception):
+                raise exe
+            return exe
+
+    return Fake()
+
+
+def _project_fixture(tmp_path):
+    """Two listeners: pid 111 inside the project, pid 222 in somebody else's."""
+    return tmp_path.resolve(), [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=5432, pids={222}, names={"postgres"}),
+    ]
+
+
+def test_project_root_finds_the_repository_root(tmp_path):
+    (tmp_path / ".git").mkdir()
+    nested = tmp_path / "src" / "pkg"
+    nested.mkdir(parents=True)
+    found = project_root(nested)
+    _check(found == tmp_path.resolve(), f"expected {tmp_path}, got {found}")
+
+
+def test_project_root_falls_back_to_the_start_directory(tmp_path):
+    nested = tmp_path / "a" / "b"
+    nested.mkdir(parents=True)
+    found = project_root(nested)
+    _check(found == nested.resolve(), f"expected the start directory, got {found}")
+
+
+@pytest.mark.parametrize(
+    ("cwd_rel", "exe_rel", "denied", "expected"),
+    [
+        ("server", None, None, True),  # cwd inside the project
+        (None, ".venv/bin/python", None, True),  # interpreter inside the project
+        (None, "node_modules/.bin/vite", "cwd", True),  # cwd denied, exe still matches
+        ("../elsewhere", None, None, False),  # outside the project
+        (None, None, "both", False),  # neither leg readable
+    ],
+    ids=["cwd", "exe", "cwd-denied", "outside", "both-denied"],
+)
+def test_belongs_to_project(monkeypatch, tmp_path, cwd_rel, exe_rel, denied, expected):
+    """Either leg inside the project is enough: cwd is the true signal, exe the fallback."""
+    root = tmp_path.resolve()
+    cwd = str(root / cwd_rel) if cwd_rel else None
+    exe = str(root / exe_rel) if exe_rel else None
+    if denied in ("cwd", "both"):
+        cwd = psutil.AccessDenied(111)
+    if denied == "both":
+        exe = psutil.NoSuchProcess(111)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=cwd, exe=exe)
+    )
+
+    got = _belongs_to_project(111, root)
+
+    _check(got is expected, f"cwd={cwd!r} exe={exe!r} -> {got!r}, expected {expected!r}")
+
+
+def test_in_project_reads_each_process_once(monkeypatch, tmp_path):
+    root = tmp_path.resolve()
+    calls = []
+
+    def fake_process(pid):
+        calls.append(pid)
+        return _fake_proc(cwd=str(root))
+
+    monkeypatch.setattr("pkport.main.psutil.Process", fake_process)
+    row = PortRow(port=3000, pids={111, 222})
+    _check(in_project(row, root), "expected the row to match")
+    after_first = len(calls)
+    _check(after_first == 1, f"any() should stop at the first match, got {after_first} reads")
+    _check(in_project(row, root), "expected the cached answer to match")
+    _check(len(calls) == after_first, f"expected no re-read, got {len(calls)} reads")
+
+
+def _run_project_listing(monkeypatch, root, rows, inside_pids=()):
+    """Run `pkport -l --filter-cwd` headlessly; return (joined output, raw lines).
+
+    Pids listed in `inside_pids` report a working directory inside `root`; every other pid
+    reports none, which is the Windows case the filter has to survive.
+    """
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process",
+        lambda pid: _fake_proc(cwd=str(root) if pid in inside_pids else None),
+    )
+    messages = _record_echo(monkeypatch)
+
+    list_plain(project=root)
+
+    return " ".join(messages), messages
+
+
+def test_list_plain_narrows_to_the_project(monkeypatch, tmp_path):
+    root, rows = _project_fixture(tmp_path)
+
+    body, _ = _run_project_listing(monkeypatch, root, rows, inside_pids={111})
+
+    _check("3000" in body, f"expected the project's port, got: {body!r}")
+    _check("5432" not in body, f"expected the other project's port hidden, got: {body!r}")
+
+
+def test_list_plain_fails_open_when_nothing_matches(monkeypatch, tmp_path):
+    rows = [PortRow(port=5432, pids={222}, names={"postgres"})]
+
+    body, _ = _run_project_listing(monkeypatch, tmp_path.resolve(), rows)
+
+    _check("showing all ports" in body, f"expected the fallback note, got: {body!r}")
+    _check("5432" in body, f"expected the row to survive the fallback, got: {body!r}")
+
+
+def test_list_plain_marks_the_project_filter(monkeypatch, tmp_path):
+    root = tmp_path.resolve()
+    rows = [PortRow(port=3000, pids={111}, names={"node"})]
+
+    _, lines = _run_project_listing(monkeypatch, root, rows, inside_pids={111})
+
+    _check(
+        "[project]" in lines[0],
+        f"expected the marker on the header line, got: {lines[0]!r}",
+    )
+
+
+def test_list_plain_has_no_marker_without_a_project(monkeypatch):
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda **_: [PortRow(port=3000, pids={111}, names={"node"})],
+    )
+    messages = _record_echo(monkeypatch)
+
+    list_plain()
+
+    _check(
+        "[project]" not in messages[0],
+        f"expected no marker on the header line, got: {messages[0]!r}",
+    )
+
+
+def _drive_project_picker(monkeypatch, root, rows):
+    """Press f then q in the picker; return the header title and the visible row titles."""
+    _, choices = _drive_select_row(monkeypatch, "fq", rows, project=root)
+    return _title(choices[0]), [_title(choice) for choice in _rows_of(choices)]
+
+
+def test_select_row_project_filter_narrows_the_list(monkeypatch, tmp_path):
+    root, rows = _project_fixture(tmp_path)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process",
+        lambda pid: _fake_proc(cwd=str(root) if pid == 111 else None),
+    )
+
+    header, titles = _drive_project_picker(monkeypatch, root, rows)
+
+    _check(len(titles) == 1, f"expected only the project's row, got {len(titles)}")
+    _check("3000" in titles[0], f"expected port 3000, got: {titles[0]!r}")
+    _check("[project]" in header, f"expected the marker, got: {header!r}")
+
+
+def test_select_row_project_filter_fails_open(monkeypatch, tmp_path):
+    root = tmp_path.resolve()
+    rows = [PortRow(port=5432, pids={222}, names={"postgres"})]
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None)
+    )
+
+    header, titles = _drive_project_picker(monkeypatch, root, rows)
+
+    _check(len(titles) == 1, f"expected the row to survive the fallback, got {len(titles)}")
+    _check("showing all" in header, f"expected the fallback note in the header, got: {header!r}")
+
+
+def test_select_row_project_key_is_a_no_op_without_a_project(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"node"})]
+
+    _, choices = _drive_select_row(monkeypatch, "fq", rows)
+
+    body = _rows_of(choices)
+    _check(len(body) == 1, f"expected the list unchanged, got {len(body)}")
+    _check("[project]" not in _title(choices[0]), "expected no marker without a project")

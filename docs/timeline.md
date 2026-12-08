@@ -210,3 +210,15 @@
   "with Docker running" half of the issue's acceptance criteria is covered by unit tests against
   the documented `docker ps` output shape, not by a real container, because no daemon was
   available to start one.
+- Implemented #24: `--filter-cwd`, and `f` in the picker, keep only the processes belonging to
+  the current project — the git root above the working directory. A row matches on its working
+  directory or its executable, so an interpreter under `.venv`/`node_modules` is caught even
+  when Windows refuses to report the cwd. The predicate is computed lazily per row and cached,
+  so the filter costs nothing while it is off, and it fails open: with no match, every row is
+  shown and the header says "showing all".
+- A test caught a one-render lag of my own making: `rerender()` wrote the header before
+  `view()` recomputed the filter's fallback flag, so the header reported the previous state.
+  The list is now built first and the header written after it.
+- Verified both paths against the real machine rather than only in tests: from the repository
+  the list narrows to the handful of listeners started there, and from an empty directory no
+  process matches, so the fallback prints its note and shows all 44 ports.
