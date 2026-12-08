@@ -24,6 +24,12 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 - **Grouped view** — press `g` to collapse ports held by the same process into one row, showing that process once instead of once per port, so an editor holding six ports takes one line instead of six.
 - **Kill several at once** — `space` marks rows and `Enter` kills the marked set after a single confirmation, instead of one trip through the picker per port.
 - **Live list** — the picker rescans and redraws every couple of seconds, so a server that died (or appeared) shows up on its own like a task manager. `r` forces an immediate refresh. While rows are marked the rescan pauses so nothing moves under your selection, but the CPU numbers keep ticking.
+- **Project scoping** — press `f` in the picker, or pass `--filter-cwd`, to keep only the
+  servers started from the current project. The project is the git root above the working
+  directory, and a row matches on its working directory or its executable, so an interpreter
+  under `.venv`/`node_modules` is caught even when the OS refuses to report where it runs.
+  The filter fails open: if nothing matches, everything is shown and the header says so rather
+  than leaving an empty list.
 - **Container names** — when a port is published by a container, the container's name is shown
   beside the proxy process that owns it, so `com.docker.backend` on 5432 reads as
   `postgres-dev`. Docker is optional: absent or stopped, the output is unchanged and the scan
@@ -113,6 +119,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `Enter`  | Kill the marked rows, or the highlighted one |
 | `p`      | Toggle the process executable path column |
 | `g`      | Group ports by process (and back)         |
+| `f`      | Show only rows belonging to this project (and back) |
 | `r`      | Rescan and redraw now (the list also self-refreshes) |
 | `a`      | Kill a custom port (prompts for the number) |
 | `q`      | Quit the picker                           |
@@ -123,6 +130,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | ----------------------- | -------------------------------------------------------- |
 | `pkport`                | Launch the interactive TUI (or plain list if not a TTY)  |
 | `pkport --list` / `-l`  | List all listening TCP ports with PID and process name   |
+| `pkport --filter-cwd`   | Keep only processes whose working directory or executable is in this project |
 | `pkport --kill PORT` / `-k PORT` | Kill the process listening on `PORT`          |
 | `pkport -y` / `--yes`   | Skip the confirmation prompt (used with `--kill`)        |
 | `pkport --version`      | Print the installed version                              |

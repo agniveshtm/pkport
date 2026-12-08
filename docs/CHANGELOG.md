@@ -9,6 +9,10 @@ and `pkport.exe`.
 
 ### Added
 
+- `--filter-cwd`, and `f` in the picker, keep only the processes that belong to the current
+  project — the git root above the working directory, matched on a process's working directory
+  or its executable path. The header is marked `[project]` while it narrows, and the filter
+  fails open: when nothing matches, every row is shown and the header says so.
 - A container-published port shows the container's name beside the proxy process that owns it,
   so a Docker dev server is identifiable instead of reading as `com.docker.backend`. Resolved
   from the Docker CLI, which stays optional: absent or stopped, the output is unchanged and the

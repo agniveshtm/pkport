@@ -6,6 +6,7 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib import metadata
+from pathlib import Path
 from time import monotonic, sleep
 from typing import TypeVar, cast
 import click
@@ -26,6 +27,8 @@ class PortRow:
     users: set[str] = field(default_factory=set)
     containers: set[str] = field(default_factory=set)  # containers publishing this port
     cpu: float | None = None  # summed over the row's pids; None when it can't be read
+    # None until the project predicate is asked for; see in_project()
+    project: bool | None = None
 
 
 @dataclass
@@ -39,6 +42,7 @@ class ProcessRow:
     users: set[str] = field(default_factory=set)
     containers: set[str] = field(default_factory=set)
     cpu: float | None = None
+    project: bool | None = None
 
 
 Row = PortRow | ProcessRow
@@ -219,6 +223,55 @@ def _safe_attr(read: Callable[[], _T]) -> _T | None:
         return read()
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return None
+
+
+def project_root(start: Path | None = None) -> Path:
+    """The git root at or above `start` (default: the working directory).
+
+    `.git` is a file rather than a directory in a worktree or submodule, so existence is
+    what is checked, not directory-ness. Outside a repository the start directory is the
+    project, which keeps the filter useful in a plain folder.
+    """
+    root = (start or Path.cwd()).resolve()
+    for candidate in (root, *root.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return root
+
+
+def _is_within(candidate: str | None, root: Path) -> bool:
+    if not candidate:
+        return False
+    try:
+        return Path(candidate).resolve().is_relative_to(root)
+    except (OSError, ValueError):
+        return False
+
+
+def _belongs_to_project(pid: int, root: Path) -> bool:
+    """True when the pid's working directory or executable sits inside `root`.
+
+    The working directory is the better signal for a server started from the project, but
+    Windows refuses it for most processes and some processes simply have none — so the
+    executable path is checked as well, which is what catches an interpreter living inside
+    the project (`.venv/bin/python`, `node_modules/...`).
+    """
+    try:
+        proc = psutil.Process(pid)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
+    return _is_within(_safe_attr(proc.cwd), root) or _is_within(_safe_attr(proc.exe), root)
+
+
+def in_project(row: Row, root: Path) -> bool:
+    """Whether a row belongs to `root`, computed once per row object.
+
+    Lazily computed rather than collected during the scan so the filter costs nothing until
+    it is switched on, and cached so repeated renders do not re-read cwd() and exe().
+    """
+    if row.project is None:
+        row.project = any(_belongs_to_project(pid, root) for pid in row.pids)
+    return row.project
 
 
 @dataclass
@@ -680,10 +733,13 @@ def select_row(
     rows: list[PortRow],
     rescan: Callable[[bool], list[PortRow]] | None = None,
     refresh_cpu: Callable[[], dict[int, float]] | None = None,
+    project: Path | None = None,
 ) -> list[Row] | CustomPortRequest | None:
     state: dict = {
         "show_paths": False,
         "grouped": False,
+        "filter_cwd": False,
+        "filter_fell_back": False,
         "rows": list(rows),
         # port -> the pids it was marked against, so a mark cannot outlive its process
         "selected": {},
@@ -694,8 +750,17 @@ def select_row(
     live: list[questionary.Choice] = []
 
     def view() -> list[Row]:
+        rows = state["rows"]
+        state["filter_fell_back"] = False
+        if state["filter_cwd"] and project is not None:
+            matching = [row for row in rows if in_project(row, project)]
+            # fail open: a filter that matched nothing must never leave an empty list
+            if matching:
+                rows = matching
+            else:
+                state["filter_fell_back"] = bool(rows)
         visible: list[Row] = []
-        visible.extend(group_by_process(state["rows"]) if state["grouped"] else state["rows"])
+        visible.extend(group_by_process(rows) if state["grouped"] else rows)
         return visible
 
     def is_marked(row: Row) -> bool:
@@ -706,6 +771,11 @@ def select_row(
 
     def header_text() -> str:
         text = UNSELECTED_MARK + format_header(state["show_paths"], state["grouped"])
+        if state["filter_cwd"]:
+            if state["filter_fell_back"]:
+                text += "   ⚠ no process belongs to this project, showing all"
+            else:
+                text += "   [project]"
         if state["stale"]:
             text += "   ⚠ auto-refresh stopped, press r"
         return text
@@ -822,10 +892,12 @@ def select_row(
         ic = control(app)
         if ic is None:
             return
-        header.title = header_text()
         pointed = ic.get_pointed_at().value if ic.choices else None
         keep = set(row_ports(pointed)) if isinstance(pointed, (PortRow, ProcessRow)) else set()
+        # built first: view() is what recomputes the filter's fallback flag, and the header
+        # reports it, so reading the header any earlier would show the previous render's state
         choices = build_choices()
+        header.title = header_text()
         ic.choices = choices
         ic.pointed_at = _selectable_index(choices, keep)
         app.invalidate()
@@ -869,6 +941,14 @@ def select_row(
             # regrouping changes what a single row covers, so a port-level mark would no
             # longer mean "this row"; drop it rather than guess
             state["selected"].clear()
+            rerender(event.app)
+
+    @bindings.add("f", eager=True)
+    def toggle_project(event):
+        with lock:
+            if project is None:
+                return  # nothing to filter against
+            state["filter_cwd"] = not state["filter_cwd"]
             rerender(event.app)
 
     @bindings.add("p", eager=True)
@@ -1002,13 +1082,16 @@ def resolve_port(rows: Sequence[Row], port: int) -> Row | None:
     return row
 
 
-def print_rows(rows: list[PortRow], show_paths: bool = False) -> None:
-    click.echo(click.style(format_header(show_paths), fg="bright_black"))
+def print_rows(rows: list[PortRow], show_paths: bool = False, note: str = "") -> None:
+    header = format_header(show_paths)
+    if note:
+        header += f"   {note}"
+    click.echo(click.style(header, fg="bright_black"))
     for row in rows:
         click.echo(format_row(row, show_paths))
 
 
-def interactive_tui(subtitle: str) -> None:
+def interactive_tui(subtitle: str, project: Path | None = None) -> None:
     print_banner(subtitle)
     cache = ProcCache()
     while True:
@@ -1034,6 +1117,7 @@ def interactive_tui(subtitle: str) -> None:
             ),
             # CPU-only: skips the per-process name/owner reads a full scan repeats
             refresh_cpu=lambda: _sample_cpu(cache),
+            project=project,
         )
         if picked is None:
             print_cancelled()
@@ -1083,20 +1167,34 @@ def interactive_tui(subtitle: str) -> None:
             click.echo(click.style(result.message, fg=result.color))
 
 
-def list_plain(show_paths: bool = False) -> None:
+def list_plain(show_paths: bool = False, project: Path | None = None) -> None:
     rows = scan_ports(collect_paths=show_paths)
     if not rows:
         click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
         return
-    print_rows(rows, show_paths)
+    note = ""
+    if project is not None:
+        matching = [row for row in rows if in_project(row, project)]
+        if matching:
+            rows = matching
+            note = "[project]"
+        else:
+            # fail open, and say so rather than print a table that silently ignored the flag
+            click.echo(
+                click.style(
+                    "No listening process belongs to this project; showing all ports.",
+                    fg="yellow",
+                )
+            )
+    print_rows(rows, show_paths, note)
 
 
-def run(subtitle: str) -> None:
+def run(subtitle: str, project: Path | None = None) -> None:
     if sys.stdin.isatty() and sys.stdout.isatty():
-        interactive_tui(subtitle)
+        interactive_tui(subtitle, project=project)
     else:
         print_banner(subtitle)
-        list_plain()
+        list_plain(project=project)
 
 
 def kill_port_flow(port: int, assume_yes: bool) -> int:
@@ -1121,25 +1219,19 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
     return result.exit_code
 
 
-def _list_callback(ctx, param, value):
-    if not value or ctx.resilient_parsing:
-        return
-    print_banner("Listening TCP ports")
-    list_plain()
-    ctx.exit()
-
-
 @click.command(
     context_settings={"ignore_unknown_options": False},
 )
 @click.version_option(version=_version(), prog_name="pkport")
 @click.option(
-    "--list", "-l",
+    "--list", "-l", "list_",
     is_flag=True,
-    callback=_list_callback,
-    expose_value=False,
-    is_eager=True,
     help="List all listening TCP ports with their owning process.",
+)
+@click.option(
+    "--filter-cwd",
+    is_flag=True,
+    help="Keep only processes whose executable or working directory is in this project.",
 )
 @click.option(
     "--kill", "-k",
@@ -1148,11 +1240,16 @@ def _list_callback(ctx, param, value):
 )
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
-def main(ctx, kill, yes):
+def main(ctx, list_, kill, yes, filter_cwd):
     """Discover and kill dev server ports"""
+    project = project_root() if filter_cwd else None
+    if list_:
+        print_banner("Listening TCP ports")
+        list_plain(project=project)
+        ctx.exit()
     if kill is not None:
         ctx.exit(kill_port_flow(kill, yes))
-    run("Discover and kill dev server ports")
+    run("Discover and kill dev server ports", project=project)
 
 
 if __name__ == "__main__":

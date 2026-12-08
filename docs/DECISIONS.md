@@ -310,3 +310,34 @@ within ten seconds, and retrying it is pure cost.
 Every failure mode — no CLI, no daemon, no permission, the two-second timeout — collapses to an
 empty mapping and the scan carries on. A dev-server tool that refuses to list ports because a
 container runtime is unhappy has the priorities backwards.
+
+## 2026-12-05 — The project filter matches on cwd or exe, is computed lazily, and fails open
+
+On a busy machine most of the list belongs to something else, and "which of these did I start
+from here" is the question a developer actually has. The project is the git root at or above
+the working directory; outside a repository the working directory is the project, so the filter
+still means something in a plain folder.
+
+Two signals, not one. `cwd()` is what actually identifies a server started from the project,
+but Windows refuses it for most processes and some processes simply have none — so the
+executable path is checked too, which is what catches an interpreter living inside the project
+(`.venv/bin/python`, `node_modules/.bin/vite`). A row matches when either signal does. That
+ordering matters for the issue's acceptance criterion: an unresolvable cwd must never hide a
+row that would match on its executable.
+
+Computed lazily, per row, rather than during the scan. `exe()` is the expensive read — it is
+the whole reason the `PATH` column is opt-in behind `p` — and the filter is off by default, so
+paying for it on every scan would slow the common case for a feature nobody asked for.
+`in_project()` fills the flag on first ask and caches it on the row, so repeated renders do not
+re-read. `any()` also short-circuits, so a row whose first pid matches costs one read.
+
+Fails open. If nothing matches, every row is shown and the header says so. A filter the user
+cannot see, returning an empty list over a machine that plainly has listeners, is the trap the
+issue named. Both views — the picker and `pkport -l` — mark the narrowing header with
+`[project]`, and say "no process belongs to this project, showing all" when it gave up. The
+plain listing is the scriptable path, so it cannot be the one that stays silent about having
+filtered.
+
+One implementation note worth keeping: the header is now written *after* the choice list is
+built. `view()` is what recomputes the fallback flag, and building the header first made it
+report the previous render's state — a one-render lag that a test caught rather than a user.
