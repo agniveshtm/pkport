@@ -1765,56 +1765,33 @@ def test_project_root_falls_back_to_the_start_directory(tmp_path):
     _check(found == nested.resolve(), f"expected the start directory, got {found}")
 
 
-def test_belongs_to_project_matches_the_working_directory(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    ("cwd_rel", "exe_rel", "denied", "expected"),
+    [
+        ("server", None, None, True),  # cwd inside the project
+        (None, ".venv/bin/python", None, True),  # interpreter inside the project
+        (None, "node_modules/.bin/vite", "cwd", True),  # cwd denied, exe still matches
+        ("../elsewhere", None, None, False),  # outside the project
+        (None, None, "both", False),  # neither leg readable
+    ],
+    ids=["cwd", "exe", "cwd-denied", "outside", "both-denied"],
+)
+def test_belongs_to_project(monkeypatch, tmp_path, cwd_rel, exe_rel, denied, expected):
+    """Either leg inside the project is enough: cwd is the true signal, exe the fallback."""
     root = tmp_path.resolve()
+    cwd = str(root / cwd_rel) if cwd_rel else None
+    exe = str(root / exe_rel) if exe_rel else None
+    if denied in ("cwd", "both"):
+        cwd = psutil.AccessDenied(111)
+    if denied == "both":
+        exe = psutil.NoSuchProcess(111)
     monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=str(root / "server"))
-    )
-    _check(_belongs_to_project(111, root), "expected a cwd inside the project to match")
-
-
-def test_belongs_to_project_matches_the_executable_path(monkeypatch, tmp_path):
-    root = tmp_path.resolve()
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process",
-        lambda pid: _fake_proc(exe=str(root / ".venv" / "bin" / "python")),
-    )
-    _check(_belongs_to_project(111, root), "expected an interpreter inside the project")
-
-
-def test_belongs_to_project_uses_exe_when_cwd_is_denied(monkeypatch, tmp_path):
-    """The issue's core case: Windows refuses cwd() for most processes."""
-    root = tmp_path.resolve()
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process",
-        lambda pid: _fake_proc(
-            cwd=psutil.AccessDenied(111), exe=str(root / "node_modules" / ".bin" / "vite")
-        ),
-    )
-    _check(
-        _belongs_to_project(111, root),
-        "an unresolvable cwd must not hide a row that matches on the exe path",
+        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=cwd, exe=exe)
     )
 
+    got = _belongs_to_project(111, root)
 
-def test_belongs_to_project_rejects_an_outside_process(monkeypatch, tmp_path):
-    root = tmp_path.resolve()
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process",
-        lambda pid: _fake_proc(cwd=str(tmp_path.parent / "elsewhere"), exe=None),
-    )
-    _check(not _belongs_to_project(111, root), "expected an outside process not to match")
-
-
-def test_belongs_to_project_survives_both_reads_being_denied(monkeypatch, tmp_path):
-    root = tmp_path.resolve()
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process",
-        lambda pid: _fake_proc(
-            cwd=psutil.AccessDenied(111), exe=psutil.NoSuchProcess(111)
-        ),
-    )
-    _check(not _belongs_to_project(111, root), "expected an unreadable process not to match")
+    _check(got is expected, f"cwd={cwd!r} exe={exe!r} -> {got!r}, expected {expected!r}")
 
 
 def test_in_project_reads_each_process_once(monkeypatch, tmp_path):
@@ -1834,60 +1811,55 @@ def test_in_project_reads_each_process_once(monkeypatch, tmp_path):
     _check(len(calls) == after_first, f"expected no re-read, got {len(calls)} reads")
 
 
+def _run_project_listing(monkeypatch, root, rows, inside_pids=()):
+    """Run `pkport -l --filter-cwd` headlessly; return (joined output, raw lines).
+
+    Pids listed in `inside_pids` report a working directory inside `root`; every other pid
+    reports none, which is the Windows case the filter has to survive.
+    """
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process",
+        lambda pid: _fake_proc(cwd=str(root) if pid in inside_pids else None),
+    )
+    messages = _record_echo(monkeypatch)
+
+    list_plain(project=root)
+
+    return " ".join(messages), messages
+
+
 def test_list_plain_narrows_to_the_project(monkeypatch, tmp_path):
     root = tmp_path.resolve()
     rows = [
         PortRow(port=3000, pids={111}, names={"node"}),
         PortRow(port=5432, pids={222}, names={"postgres"}),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process",
-        lambda pid: _fake_proc(cwd=str(root) if pid == 111 else None),
-    )
-    messages = _record_echo(monkeypatch)
 
-    list_plain(project=root)
+    body, _ = _run_project_listing(monkeypatch, root, rows, inside_pids={111})
 
-    body = " ".join(messages)
-    _check("3000" in body, f"expected the project's port, got: {messages!r}")
-    _check("5432" not in body, f"expected the other project's port hidden, got: {messages!r}")
+    _check("3000" in body, f"expected the project's port, got: {body!r}")
+    _check("5432" not in body, f"expected the other project's port hidden, got: {body!r}")
 
 
 def test_list_plain_fails_open_when_nothing_matches(monkeypatch, tmp_path):
-    root = tmp_path.resolve()
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda **_: [PortRow(port=5432, pids={222}, names={"postgres"})],
-    )
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None)
-    )
-    messages = _record_echo(monkeypatch)
+    rows = [PortRow(port=5432, pids={222}, names={"postgres"})]
 
-    list_plain(project=root)
+    body, _ = _run_project_listing(monkeypatch, tmp_path.resolve(), rows)
 
-    body = " ".join(messages)
-    _check("showing all ports" in body, f"expected the fallback note, got: {messages!r}")
-    _check("5432" in body, f"expected the row to survive the fallback, got: {messages!r}")
+    _check("showing all ports" in body, f"expected the fallback note, got: {body!r}")
+    _check("5432" in body, f"expected the row to survive the fallback, got: {body!r}")
 
 
 def test_list_plain_marks_the_project_filter(monkeypatch, tmp_path):
     root = tmp_path.resolve()
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda **_: [PortRow(port=3000, pids={111}, names={"node"})],
-    )
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=str(root))
-    )
-    messages = _record_echo(monkeypatch)
+    rows = [PortRow(port=3000, pids={111}, names={"node"})]
 
-    list_plain(project=root)
+    _, lines = _run_project_listing(monkeypatch, root, rows, inside_pids={111})
 
     _check(
-        "[project]" in messages[0],
-        f"expected the marker on the header line, got: {messages[0]!r}",
+        "[project]" in lines[0],
+        f"expected the marker on the header line, got: {lines[0]!r}",
     )
 
 
