@@ -13,8 +13,13 @@ import click
 import psutil
 import questionary
 from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import FormattedTextControl, HSplit, Window
+from prompt_toolkit.layout.containers import to_container
+from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.widgets import Frame
 from questionary.prompts.common import InquirerControl
 from pkport.ui import HINT, STYLE, print_banner, print_cancelled
 
@@ -74,6 +79,17 @@ def _matches_query(row: Row, query: str) -> bool:
     fields.extend(row.users)
     fields.extend(row.containers)
     return any(needle in field.lower() for field in fields)
+
+
+def _search_box_tokens(state: dict) -> StyleAndTextTuples:
+    """The contents of the search box, kept out of the TUI so a test can read it."""
+    if not state["query"] and not state["filtering"]:
+        return [("class:searchbox-idle", "/ type to filter, Enter to stop typing")]
+    text = f"/ {state['query']}{'▏' if state['filtering'] else ''}"
+    if state["query_missed"]:
+        return [("class:searchbox-miss", text), ("class:searchbox-idle", "  no match")]
+    style = "class:searchbox-active" if state["filtering"] else "class:searchbox"
+    return [(style, text)]
 
 
 def group_by_process(rows: list[PortRow]) -> list[ProcessRow]:
@@ -806,12 +822,6 @@ def select_row(
                 text += "   [project]"
         if state["stale"]:
             text += "   ⚠ auto-refresh stopped, press r"
-        # last, so the caret sits at the end of the line while the operator is typing
-        if state["query"]:
-            caret = "▏" if state["filtering"] else ""
-            text += f"   / {state['query']}{caret}"
-            if state["query_missed"]:
-                text += " (no match)"
         return text
 
     def label_for(row: Row) -> str:
@@ -845,6 +855,23 @@ def select_row(
         # j/k would steal two letters from the `/` query; arrows already move the pointer
         use_jk_keys=False,
     )
+
+    # A bordered search box above the rows. questionary renders its own search line *below*
+    # the list, and only while its internal filter is set — pkport filters in view() instead,
+    # so that line never appears and this window takes the slot between the prompt and the rows.
+    search_box = Frame(
+        Window(
+            FormattedTextControl(lambda: _search_box_tokens(state)),
+            height=Dimension.exact(1),
+            style="class:searchbox-window",
+        ),
+        title="filter",
+    )
+    layout_root = question.application.layout.container
+    if isinstance(layout_root, HSplit):
+        # to_container(): Frame is a widget wrapper, and the layout tree calls reset()/write_to_screen()
+        # on whatever it holds, so the raw object raises AttributeError
+        layout_root.children.insert(1, to_container(search_box))
 
     bindings = cast(KeyBindings, question.application.key_bindings)
 
@@ -1013,7 +1040,9 @@ def select_row(
     @bindings.add(Keys.Any, filter=typing)
     def type_query(event):
         if not event.data.isprintable():
-            return
+            # Hand the arrows, Ctrl+C and the rest back to questionary. A catch-all that
+            # swallowed them would leave no way out of the box but the two keys bound here.
+            return NotImplemented
         with lock:
             state["query"] += event.data
             rerender(event.app)

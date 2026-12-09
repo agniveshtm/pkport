@@ -9,10 +9,11 @@ and `pkport.exe`.
 
 ### Added
 
-- `/` in the picker narrows the list as you type. The query matches ports, process names,
-  users and container names — not the rendered line, whose PID and CPU digits would match
-  almost anything. `Backspace` edits, `Esc` clears, and `Enter` commits the query instead of
-  killing, so a half-typed search cannot kill the row it happens to be pointing at. Every
+- `/` in the picker narrows the list as you type, in a bordered `filter` box drawn above the
+  rows so there is no doubt whether the search is active. The query matches ports, process
+  names, users and container names — not the rendered line, whose PID and CPU digits would
+  match almost anything. `Backspace` edits, `Esc` clears, and `Enter` commits the query instead
+  of killing, so a half-typed search cannot kill the row it happens to be pointing at. Every
   other key stays a single-key command while you are not typing.
 - `--filter-cwd`, and `f` in the picker, keep only the processes that belong to the current
   project — the git root above the working directory, matched on a process's working directory

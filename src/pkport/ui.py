@@ -20,6 +20,15 @@ STYLE = questionary.Style(
         ("selected", "fg:ansigreen"),
         ("separator", "fg:ansibrightblack"),
         ("disabled", "fg:ansired"),
+        # the search box above the rows: a bordered frame with a title, so it reads as an
+        # input rather than as another line of the table
+        ("frame", "fg:ansicyan"),
+        ("frame.border", "fg:ansicyan"),
+        ("frame.label", "fg:ansicyan bold"),
+        ("searchbox", "fg:white bold"),
+        ("searchbox-idle", "fg:ansibrightblack"),
+        ("searchbox-active", "fg:ansicyan bold"),
+        ("searchbox-miss", "fg:ansired bold"),
     ]
 )
 

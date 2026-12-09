@@ -1,3 +1,4 @@
+import io
 # only to name TimeoutExpired; no process is ever started here
 import subprocess  # nosec B404
 import sys
@@ -13,6 +14,7 @@ from click.testing import CliRunner
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.plain_text import PlainTextOutput
 
 from questionary.prompts.common import InquirerControl
 
@@ -41,6 +43,7 @@ from pkport.main import (
     _install_refresh,
     _belongs_to_project,
     _matches_query,
+    _search_box_tokens,
     _record_refresh_failure,
     _parse_docker_ps,
     _published_ports,
@@ -1998,7 +2001,6 @@ def test_typing_a_query_narrows_the_list(monkeypatch):
     titles = [_title(choice) for choice in _rows_of(choices)]
     _check(len(titles) == 1, f"expected one matching row, got: {titles!r}")
     _check("5432" in titles[0], f"expected postgres, got: {titles!r}")
-    _check("/ post" in _title(choices[0]), f"expected the query in the header, got: {_title(choices[0])!r}")
 
 
 def test_filtering_keeps_the_header_and_hint(monkeypatch):
@@ -2015,7 +2017,8 @@ def test_letters_type_into_the_query_instead_of_running_commands(monkeypatch):
     _, choices = _drive_select_row(monkeypatch, "/po\rq", _query_rows())
 
     header = _title(choices[0])
-    _check("/ po" in header, f"expected the query typed, got: {header!r}")
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check(len(titles) == 1 and "5432" in titles[0], f"'p' should have been typed, got: {titles!r}")
     _check("PATH" not in header, f"'p' must not have toggled paths, got: {header!r}")
 
 
@@ -2027,10 +2030,9 @@ def test_commands_work_again_once_the_query_is_committed(monkeypatch):
 
 
 def test_enter_while_typing_commits_the_query_instead_of_killing(monkeypatch):
-    result, choices = _drive_select_row(monkeypatch, "/post\rq", _query_rows())
+    result, _ = _drive_select_row(monkeypatch, "/post\rq", _query_rows())
 
     _check(result is None, f"Enter must not pick while typing, got: {result!r}")
-    _check(not _title(choices[0]).endswith("▏"), "expected the caret gone after committing")
 
 
 def test_backspace_edits_the_query(monkeypatch):
@@ -2045,13 +2047,93 @@ def test_escape_clears_the_query(monkeypatch):
 
     titles = [_title(choice) for choice in _rows_of(choices)]
     _check(len(titles) == 3, f"expected every row back, got: {titles!r}")
-    _check("/ " not in _title(choices[0]), f"expected no query marker, got: {_title(choices[0])!r}")
 
 
 def test_a_query_that_matches_nothing_shows_every_row(monkeypatch):
+    # the box reports the miss (see the token tests); the list must not go dead
     _, choices = _drive_select_row(monkeypatch, "/zzz\rq", _query_rows())
 
     titles = [_title(choice) for choice in _rows_of(choices)]
     _check(len(titles) == 3, f"expected a fail-open rather than a dead list, got: {titles!r}")
-    _check("no match" in _title(choices[0]), f"expected the header to say so, got: {_title(choices[0])!r}")
+
+
+def test_search_box_shows_the_hint_when_idle():
+    tokens = _search_box_tokens({"query": "", "filtering": False, "query_missed": False})
+
+    _check("type to filter" in tokens[0][1], f"got: {tokens!r}")
+
+
+def test_search_box_shows_the_query_with_a_caret_while_typing():
+    tokens = _search_box_tokens({"query": "po", "filtering": True, "query_missed": False})
+
+    _check(tokens[0][1] == "/ po▏", f"got: {tokens!r}")
+    _check(tokens[0][0] == "class:searchbox-active", f"got: {tokens!r}")
+
+
+def test_search_box_keeps_the_query_after_it_is_committed():
+    tokens = _search_box_tokens({"query": "po", "filtering": False, "query_missed": False})
+
+    _check(tokens[0][1] == "/ po", f"got: {tokens!r}")
+    _check(tokens[0][0] == "class:searchbox", f"got: {tokens!r}")
+
+
+def test_search_box_reports_no_match():
+    tokens = _search_box_tokens({"query": "zzz", "filtering": True, "query_missed": True})
+
+    _check(tokens[0][0] == "class:searchbox-miss", f"got: {tokens!r}")
+    _check(any("no match" in token[1] for token in tokens), f"got: {tokens!r}")
+
+
+def _capture_question(monkeypatch, keys, rows):
+    """Run the picker once and hand back the questionary Question it built."""
+    captured = {}
+    real_select = questionary.select
+
+    def spy(message, choices, **kwargs):
+        question = real_select(message, choices=choices, **kwargs)
+        captured["question"] = question
+        return question
+
+    monkeypatch.setattr("pkport.main.questionary.select", spy)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        pipe.send_text(keys)
+        select_row(rows, rescan=lambda show_paths: rows)
+    return captured["question"]
+
+
+def test_the_search_box_sits_above_the_rows(monkeypatch):
+    question = _capture_question(monkeypatch, "q", _query_rows())
+
+    kinds = []
+    for window in question.application.layout.find_all_windows():
+        if window.style == "class:searchbox-window":
+            kinds.append("box")
+        elif isinstance(window.content, InquirerControl):
+            kinds.append("rows")
+        else:
+            kinds.append("other")
+
+    _check("box" in kinds, f"expected the search box in the layout, got: {kinds!r}")
+    _check("rows" in kinds, f"expected the choice list in the layout, got: {kinds!r}")
+    _check(
+        kinds.index("box") < kinds.index("rows"),
+        f"the search box must come before the rows, got: {kinds!r}",
+    )
+
+
+def test_the_search_box_renders_bordered_and_titled():
+    rows = _query_rows()
+    buffer = io.StringIO()
+
+    with create_pipe_input() as pipe, create_app_session(
+        input=pipe, output=PlainTextOutput(buffer)
+    ):
+        pipe.send_text("/post\rq")
+        select_row(rows, rescan=lambda show_paths: rows)
+
+    text = buffer.getvalue()
+    _check("| filter |" in text, f"expected the box title, got: {text[-300:]!r}")
+    _check("/ post" in text, f"expected the query inside the box, got: {text[-300:]!r}")
+    _check("┌" in text and "└" in text, f"expected a drawn border, got: {text[-300:]!r}")
+
 

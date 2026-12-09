@@ -237,3 +237,16 @@
 - The issue's spike expected a monkeypatched `InquirerControl.filtered_choices`; not needed.
   `build_choices()` already rebuilds on every `g`/`p`, so the filter is one more predicate in
   `view()`. 132 → 148 tests, driven headlessly through real keystrokes.
+- Corrected #25 after trying it for real: the query was being appended to the header row, so on
+  a long table the only sign that a search was active sat inside the thing being filtered. It is
+  now a bordered `Frame` titled `filter`, inserted between the question prompt and the rows at
+  index 1 of questionary's root `HSplit`, with `searchbox`/`-active`/`-miss` styles for the
+  contents. Two gotchas recorded in DECISIONS: questionary's own search line renders *below* the
+  list and only when its internal filter is set (which pkport never sets), and the frame has to
+  be inserted via `to_container()` or the first render dies on `Frame has no attribute reset`.
+- The catch-all typing binding now returns `NotImplemented` for non-printable keys instead of
+  swallowing them, so the arrows, `Ctrl+C` and everything else fall through to questionary while
+  the box has focus — a catch-all that eats them leaves no way out but the two keys bound here.
+- Verified the box by rendering the picker headlessly into a `PlainTextOutput` and reading the
+  drawn screen, rather than assuming `Frame` looks right: `┌────| filter |────┐` with the query
+  inside, above the rows. 148 → 154 tests.

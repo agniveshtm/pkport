@@ -381,3 +381,21 @@ The spike also concluded that overriding `InquirerControl.filtered_choices` was 
 extension point. It isn't needed: `build_choices()` already rebuilds the list on every `g` and
 `p` toggle, so filtering is one more predicate inside `view()`. No third-party internals are
 patched, nothing has to be restored in a `finally`, and there is nothing to fail loudly later.
+
+**Superseded detail: the query first rendered inside the header row, which was wrong.** It was
+appended to the header `Separator` — technically a row — so on a 40-line table the one line
+telling you a search was active was buried in the table it was filtering. First feedback after
+a real run: "i am not realizing whether the search is active or not … put the searching section
+way top before the rows even start". The query now lives in its own bordered `Frame` titled
+`filter`, inserted at index 1 of questionary's root `HSplit` — between the question prompt and
+the choice list. Three things are worth knowing:
+
+- questionary renders its own search line *below* the list, from `get_search_string_tokens()`,
+  and only while its internal `search_filter` is set. pkport never sets it (it filters in
+  `view()`), so that window stays hidden and the slot above the rows is free.
+- The frame must be inserted as `to_container(search_box)`, not as the `Frame` object: the
+  layout tree calls `reset()` and `write_to_screen()` on whatever it holds, and a raw `Frame`
+  raises `AttributeError: 'Frame' object has no attribute 'reset'` on the first render.
+- Border and title colours come from the `frame`, `frame.border` and `frame.label` classes in
+  `ui.STYLE`, with `searchbox`, `searchbox-active`, `searchbox-idle` and `searchbox-miss` for
+  the contents. A bordered box is what makes the mode legible; colour alone was not enough.
