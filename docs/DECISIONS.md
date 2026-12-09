@@ -341,3 +341,43 @@ filtered.
 One implementation note worth keeping: the header is now written *after* the choice list is
 built. `view()` is what recomputes the fallback flag, and building the header first made it
 report the previous render's state — a one-render lag that a test caught rather than a user.
+
+## 2026-12-05 — `/` opens a typing mode, because a search filter would eat the keymap
+
+Issue #25 wanted type-to-filter, and its feasibility spike found that questionary's own
+`use_search_filter=True` is the cheap path. It is also the wrong one here. That flag binds
+every printable character, and pkport's picker runs on single-key commands — `a`, `p`, `q`,
+`g`, `f`, `r` and `space`. A filter that binds them means `p` can never be typed to search for
+`postgres`, and `q` quits the tool the moment you start typing a name with a q in it. The
+spike's suggested escape hatch, moving the commands to modifiers, trades one problem for a
+worse one: `Ctrl+Q` is XON flow control in some terminals, and a tool whose whole appeal is one
+keystroke should not need chords.
+
+So `/` opens an explicit typing mode, the way less, vim and mutt do. It costs one keystroke and
+buys three things: every command keeps working, the mode is discoverable in the hint line, and
+the match predicate belongs to pkport instead of to questionary.
+
+The command bindings carry `filter=idle` and the typing bindings carry `filter=typing`, both
+derived from one `state["filtering"]` flag. While typing, a single `Keys.Any` binding appends
+printable characters; questionary's own catch-all (which exists to swallow stray typing) is
+registered earlier and loses to it. `use_jk_keys` had to be turned off: `j` and `k` are bound
+to cursor movement by default and would otherwise steal two letters out of every query.
+
+**Matching is scoped to fields — port, process names, users, container names — not to the
+rendered row.** The spike measured why: a query of `30` matched 2 of 44 rows because the PID
+and CPU digits supply the characters. Searching the line you can see is intuitive and useless.
+
+**`Enter` commits the query; it does not kill.** Two Enters to kill a filtered row is one
+keystroke more than the alternative, and the alternative kills whatever the half-typed query
+happens to leave under the pointer. A key that changes meaning based on an invisible mode is
+how people kill the wrong server.
+
+**A query that matches nothing shows every row, with `(no match)` in the header.** Same
+fail-open rule as the project filter, and one practical reason on top: questionary cannot place
+the pointer on a list whose every choice is disabled, which is the `AttributeError` behind the
+empty-picker crash fixed in 0.5.0.
+
+The spike also concluded that overriding `InquirerControl.filtered_choices` was the only
+extension point. It isn't needed: `build_choices()` already rebuilds the list on every `g` and
+`p` toggle, so filtering is one more predicate inside `view()`. No third-party internals are
+patched, nothing has to be restored in a `finally`, and there is nothing to fail loudly later.

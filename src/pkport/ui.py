@@ -1,7 +1,7 @@
 import click
 import questionary
 
-HINT = "↑/↓ · space mark · Enter kill · r refresh · a port · p paths · g group · f project · q quit"
+HINT = "↑/↓ · space mark · Enter kill · / filter · r refresh · a port · p paths · g group · f project · q quit"
 
 LOGO = """██████╗ ██╗  ██╗██████╗  ██████╗ ██████╗ ████████╗
 ██╔══██╗██║ ██╔╝██╔══██╗██╔═══██╗██╔══██╗╚══██╔══╝

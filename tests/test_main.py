@@ -40,6 +40,7 @@ from pkport.main import (
     interactive_tui,
     _install_refresh,
     _belongs_to_project,
+    _matches_query,
     _record_refresh_failure,
     _parse_docker_ps,
     _published_ports,
@@ -1923,3 +1924,134 @@ def test_select_row_project_key_is_a_no_op_without_a_project(monkeypatch):
     body = _rows_of(choices)
     _check(len(body) == 1, f"expected the list unchanged, got {len(body)}")
     _check("[project]" not in _title(choices[0]), "expected no marker without a project")
+
+
+def _query_rows():
+    return [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=5432, pids={222}, names={"postgres"}),
+        PortRow(port=8080, pids={333}, names={"python"}),
+    ]
+
+
+def _drive_paused(monkeypatch, chunks, rows, project=None):
+    """Drive the picker, sending each chunk after a pause.
+
+    Escape has to arrive on its own: the parser waits for the following key to decide whether
+    it is Alt-something, so `\\x1bq` sent as one string is read as a single Alt+q.
+    """
+    captured = {}
+    real_select = questionary.select
+
+    def spy(message, choices, **kwargs):
+        question = real_select(message, choices=choices, **kwargs)
+        captured["ic"] = next(
+            window.content
+            for window in question.application.layout.find_all_windows()
+            if isinstance(window.content, InquirerControl)
+        )
+        return question
+
+    monkeypatch.setattr("pkport.main.questionary.select", spy)
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+        def feeder():
+            for chunk in chunks:
+                time.sleep(0.1)
+                pipe.send_text(chunk)
+
+        threading.Thread(target=feeder, daemon=True).start()
+        result = select_row(
+            rows, rescan=lambda show_paths: rows, project=project or None
+        )
+    return result, captured["ic"].choices
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("8080", True),  # port
+        ("80", True),  # port substring
+        ("node", True),  # process name
+        ("NODE", True),  # case-insensitive
+        ("agniv", True),  # user
+        ("web", True),  # container
+        ("999", False),  # the PID is not a search field
+        ("42.0", False),  # nor is the rendered CPU
+    ],
+)
+def test_matches_query_is_scoped_to_searchable_fields(query, expected):
+    row = PortRow(
+        port=8080,
+        pids={999},
+        names={"node"},
+        users={"agniv"},
+        containers={"web"},
+        cpu=42.0,
+    )
+    got = _matches_query(row, query)
+    _check(got is expected, f"{query!r} -> {got!r}, expected {expected!r}")
+
+
+def test_typing_a_query_narrows_the_list(monkeypatch):
+    _, choices = _drive_select_row(monkeypatch, "/post\rq", _query_rows())
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check(len(titles) == 1, f"expected one matching row, got: {titles!r}")
+    _check("5432" in titles[0], f"expected postgres, got: {titles!r}")
+    _check("/ post" in _title(choices[0]), f"expected the query in the header, got: {_title(choices[0])!r}")
+
+
+def test_filtering_keeps_the_header_and_hint(monkeypatch):
+    _, choices = _drive_select_row(monkeypatch, "/post\rq", _query_rows())
+
+    _check(isinstance(choices[0], questionary.Separator), "expected the header first")
+    _check("PORT" in _title(choices[0]), f"expected the columns, got: {_title(choices[0])!r}")
+    _check(choices[-1].title == HINT, f"expected the hint last, got: {choices[-1].title!r}")
+
+
+def test_letters_type_into_the_query_instead_of_running_commands(monkeypatch):
+    # 'p' is the PATH toggle, so a filter that bound every printable key could never find
+    # "postgres"; the command must be inert while the operator is typing.
+    _, choices = _drive_select_row(monkeypatch, "/po\rq", _query_rows())
+
+    header = _title(choices[0])
+    _check("/ po" in header, f"expected the query typed, got: {header!r}")
+    _check("PATH" not in header, f"'p' must not have toggled paths, got: {header!r}")
+
+
+def test_commands_work_again_once_the_query_is_committed(monkeypatch):
+    _, choices = _drive_select_row(monkeypatch, "/post\rpq", _query_rows())
+
+    header = _title(choices[0])
+    _check("PATH" in header, f"'p' should toggle paths when not typing, got: {header!r}")
+
+
+def test_enter_while_typing_commits_the_query_instead_of_killing(monkeypatch):
+    result, choices = _drive_select_row(monkeypatch, "/post\rq", _query_rows())
+
+    _check(result is None, f"Enter must not pick while typing, got: {result!r}")
+    _check(not _title(choices[0]).endswith("▏"), "expected the caret gone after committing")
+
+
+def test_backspace_edits_the_query(monkeypatch):
+    _, choices = _drive_select_row(monkeypatch, "/postx\x7f\rq", _query_rows())
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check(len(titles) == 1 and "5432" in titles[0], f"expected postgres only, got: {titles!r}")
+
+
+def test_escape_clears_the_query(monkeypatch):
+    _, choices = _drive_paused(monkeypatch, ["/post", "\x1b", "q"], _query_rows())
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check(len(titles) == 3, f"expected every row back, got: {titles!r}")
+    _check("/ " not in _title(choices[0]), f"expected no query marker, got: {_title(choices[0])!r}")
+
+
+def test_a_query_that_matches_nothing_shows_every_row(monkeypatch):
+    _, choices = _drive_select_row(monkeypatch, "/zzz\rq", _query_rows())
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check(len(titles) == 3, f"expected a fail-open rather than a dead list, got: {titles!r}")
+    _check("no match" in _title(choices[0]), f"expected the header to say so, got: {_title(choices[0])!r}")
+
