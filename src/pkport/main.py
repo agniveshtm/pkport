@@ -12,8 +12,14 @@ from typing import TypeVar, cast
 import click
 import psutil
 import questionary
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import FormattedTextControl, HSplit, Window
+from prompt_toolkit.layout.containers import to_container
+from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.widgets import Frame
 from questionary.prompts.common import InquirerControl
 from pkport.ui import HINT, STYLE, print_banner, print_cancelled
 
@@ -58,6 +64,32 @@ def ports_label(row: Row) -> str:
     if len(ports) == 1:
         return f"Port {ports[0]}"
     return f"Ports {', '.join(map(str, ports))}"
+
+
+def _matches_query(row: Row, query: str) -> bool:
+    """Whether a row matches a typed filter.
+
+    Scoped to the fields worth searching — the port, process names, users and container
+    names. The rendered row is deliberately not searched: its PID and CPU digits would match
+    almost any short query, which is what makes filter-over-the-whole-line useless at 40 rows.
+    """
+    needle = query.lower()
+    fields = [str(port) for port in row_ports(row)]
+    fields.extend(row.names)
+    fields.extend(row.users)
+    fields.extend(row.containers)
+    return any(needle in field.lower() for field in fields)
+
+
+def _search_box_tokens(state: dict) -> StyleAndTextTuples:
+    """The contents of the search box, kept out of the TUI so a test can read it."""
+    if not state["query"] and not state["filtering"]:
+        return [("class:searchbox-idle", "/ type to filter, Enter to stop typing")]
+    text = f"/ {state['query']}{'▏' if state['filtering'] else ''}"
+    if state["query_missed"]:
+        return [("class:searchbox-miss", text), ("class:searchbox-idle", "  no match")]
+    style = "class:searchbox-active" if state["filtering"] else "class:searchbox"
+    return [(style, text)]
 
 
 def group_by_process(rows: list[PortRow]) -> list[ProcessRow]:
@@ -740,6 +772,9 @@ def select_row(
         "grouped": False,
         "filter_cwd": False,
         "filter_fell_back": False,
+        "query": "",
+        "filtering": False,
+        "query_missed": False,
         "rows": list(rows),
         # port -> the pids it was marked against, so a mark cannot outlive its process
         "selected": {},
@@ -752,6 +787,7 @@ def select_row(
     def view() -> list[Row]:
         rows = state["rows"]
         state["filter_fell_back"] = False
+        state["query_missed"] = False
         if state["filter_cwd"] and project is not None:
             matching = [row for row in rows if in_project(row, project)]
             # fail open: a filter that matched nothing must never leave an empty list
@@ -759,6 +795,14 @@ def select_row(
                 rows = matching
             else:
                 state["filter_fell_back"] = bool(rows)
+        if state["query"]:
+            matching = [row for row in rows if _matches_query(row, state["query"])]
+            if matching:
+                rows = matching
+            else:
+                # fail open for the same reason, and for one more: questionary cannot place
+                # the pointer on a list whose every choice is disabled
+                state["query_missed"] = bool(rows)
         visible: list[Row] = []
         visible.extend(group_by_process(rows) if state["grouped"] else rows)
         return visible
@@ -808,9 +852,34 @@ def select_row(
         # non-empty so questionary doesn't render its default "(Use arrow keys)" at the top
         instruction=" ",
         style=STYLE,
+        # j/k would steal two letters from the `/` query; arrows already move the pointer
+        use_jk_keys=False,
     )
 
+    # A bordered search box above the rows. questionary renders its own search line *below*
+    # the list, and only while its internal filter is set — pkport filters in view() instead,
+    # so that line never appears and this window takes the slot between the prompt and the rows.
+    search_box = Frame(
+        Window(
+            FormattedTextControl(lambda: _search_box_tokens(state)),
+            height=Dimension.exact(1),
+            style="class:searchbox-window",
+        ),
+        title="filter",
+    )
+    layout_root = question.application.layout.container
+    if isinstance(layout_root, HSplit):
+        # to_container(): Frame is a widget wrapper, and the layout tree calls reset()/write_to_screen()
+        # on whatever it holds, so the raw object raises AttributeError
+        layout_root.children.insert(1, to_container(search_box))
+
     bindings = cast(KeyBindings, question.application.key_bindings)
+
+    # `/` opens a typing mode instead of binding every printable key: the single-key commands
+    # are the point of this picker, and questionary's own search filter would swallow a, p, q,
+    # g, f and space, so `p` could never be typed to search for "postgres".
+    idle = Condition(lambda: not state["filtering"])
+    typing = Condition(lambda: state["filtering"])
 
     # the tick thread and the key handlers both swap `choices` and `state`, so they take
     # turns; a swap assigns the list rather than mutating it, so a render already in
@@ -906,15 +975,15 @@ def select_row(
         with lock:
             rerender(event.app)
 
-    @bindings.add("q", eager=True)
+    @bindings.add("q", eager=True, filter=idle)
     def cancel_selection(event):
         event.app.exit(result=None)
 
-    @bindings.add("a", eager=True)
+    @bindings.add("a", eager=True, filter=idle)
     def custom_port(event):
         event.app.exit(result=CUSTOM_PORT_REQUEST)
 
-    @bindings.add(" ", eager=True)
+    @bindings.add(" ", eager=True, filter=idle)
     def toggle_marked(event):
         ic = inquirer_control(event)
         row = ic.get_pointed_at().value if ic is not None else None
@@ -930,11 +999,11 @@ def select_row(
                     state["selected"][port] = pids
             rerender(event.app)
 
-    @bindings.add("r", eager=True)
+    @bindings.add("r", eager=True, filter=idle)
     def refresh_list(event):
         refresh(event.app, force=True)
 
-    @bindings.add("g", eager=True)
+    @bindings.add("g", eager=True, filter=idle)
     def toggle_grouped(event):
         with lock:
             state["grouped"] = not state["grouped"]
@@ -943,7 +1012,7 @@ def select_row(
             state["selected"].clear()
             rerender(event.app)
 
-    @bindings.add("f", eager=True)
+    @bindings.add("f", eager=True, filter=idle)
     def toggle_project(event):
         with lock:
             if project is None:
@@ -951,7 +1020,7 @@ def select_row(
             state["filter_cwd"] = not state["filter_cwd"]
             rerender(event.app)
 
-    @bindings.add("p", eager=True)
+    @bindings.add("p", eager=True, filter=idle)
     def toggle_paths(event):
         with lock:
             state["show_paths"] = not state["show_paths"]
@@ -962,8 +1031,44 @@ def select_row(
         else:
             rebuild(event)
 
+    @bindings.add("/", eager=True, filter=idle)
+    def start_query(event):
+        with lock:
+            state["filtering"] = True
+            rerender(event.app)
+
+    @bindings.add(Keys.Any, filter=typing)
+    def type_query(event):
+        if not event.data.isprintable():
+            # Hand the arrows, Ctrl+C and the rest back to questionary. A catch-all that
+            # swallowed them would leave no way out of the box but the two keys bound here.
+            return NotImplemented
+        with lock:
+            state["query"] += event.data
+            rerender(event.app)
+
+    @bindings.add(Keys.Backspace, eager=True, filter=typing)
+    def erase_query(event):
+        with lock:
+            state["query"] = state["query"][:-1]
+            rerender(event.app)
+
+    @bindings.add(Keys.Escape, eager=True, filter=typing)
+    def clear_query(event):
+        with lock:
+            state["query"] = ""
+            state["filtering"] = False
+            rerender(event.app)
+
     @bindings.add(Keys.ControlM, eager=True)
     def pick_row(event):
+        # Enter commits the query while the operator is typing. It must never kill from here:
+        # the row under the pointer at that moment is whatever the half-typed query left.
+        if state["filtering"]:
+            with lock:
+                state["filtering"] = False
+                rerender(event.app)
+            return
         ic = inquirer_control(event)
         if ic is None:
             event.app.exit(result=None)

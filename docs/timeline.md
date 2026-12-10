@@ -222,3 +222,31 @@
 - Verified both paths against the real machine rather than only in tests: from the repository
   the list narrows to the handful of listeners started there, and from an empty directory no
   process matches, so the fallback prints its note and shows all 44 ports.
+- Implemented #25: `/` opens a typing mode in the picker and narrows the list as you type,
+  matching ports, process names, users and container names. Deliberately not questionary's
+  `use_search_filter`: it binds every printable key and would swallow `a`, `p`, `q`, `g`, `f`,
+  `r` and `space`, so `p` could never be typed to search for `postgres`. The command bindings
+  now carry `filter=idle` and the typing ones `filter=typing`, both from one state flag;
+  `use_jk_keys` is off because `j`/`k` would steal two letters from every query.
+- Two deliberate safety choices: `Enter` commits the query rather than killing, so a half-typed
+  search cannot kill the row it happens to point at, and a query matching nothing fails open to
+  the full list with `(no match)` in the header — partly because questionary cannot place the
+  pointer on an all-disabled list, which is the 0.5.0 empty-picker crash. Searching is scoped to
+  fields, not the rendered row, after the issue's spike measured `30` matching 2 of 44 rows off
+  PID and CPU digits.
+- The issue's spike expected a monkeypatched `InquirerControl.filtered_choices`; not needed.
+  `build_choices()` already rebuilds on every `g`/`p`, so the filter is one more predicate in
+  `view()`. 132 → 148 tests, driven headlessly through real keystrokes.
+- Corrected #25 after trying it for real: the query was being appended to the header row, so on
+  a long table the only sign that a search was active sat inside the thing being filtered. It is
+  now a bordered `Frame` titled `filter`, inserted between the question prompt and the rows at
+  index 1 of questionary's root `HSplit`, with `searchbox`/`-active`/`-miss` styles for the
+  contents. Two gotchas recorded in DECISIONS: questionary's own search line renders *below* the
+  list and only when its internal filter is set (which pkport never sets), and the frame has to
+  be inserted via `to_container()` or the first render dies on `Frame has no attribute reset`.
+- The catch-all typing binding now returns `NotImplemented` for non-printable keys instead of
+  swallowing them, so the arrows, `Ctrl+C` and everything else fall through to questionary while
+  the box has focus — a catch-all that eats them leaves no way out but the two keys bound here.
+- Verified the box by rendering the picker headlessly into a `PlainTextOutput` and reading the
+  drawn screen, rather than assuming `Frame` looks right: `┌────| filter |────┐` with the query
+  inside, above the rows. 148 → 154 tests.

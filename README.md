@@ -24,6 +24,9 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 - **Grouped view** — press `g` to collapse ports held by the same process into one row, showing that process once instead of once per port, so an editor holding six ports takes one line instead of six.
 - **Kill several at once** — `space` marks rows and `Enter` kills the marked set after a single confirmation, instead of one trip through the picker per port.
 - **Live list** — the picker rescans and redraws every couple of seconds, so a server that died (or appeared) shows up on its own like a task manager. `r` forces an immediate refresh. While rows are marked the rescan pauses so nothing moves under your selection, but the CPU numbers keep ticking.
+- **Type to filter** — press `/` and type: the list narrows as you go, matching ports, process
+  names, users and container names. It is a mode, so `p`, `g`, `q` and the rest stay single-key
+  commands the rest of the time, and `Enter` while typing commits the search rather than killing.
 - **Project scoping** — press `f` in the picker, or pass `--filter-cwd`, to keep only the
   servers started from the current project. The project is the git root above the working
   directory, and a row matches on its working directory or its executable, so an interpreter
@@ -120,6 +123,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `p`      | Toggle the process executable path column |
 | `g`      | Group ports by process (and back)         |
 | `f`      | Show only rows belonging to this project (and back) |
+| `/`      | Filter — type to narrow, `Enter` stops typing, `Esc` clears |
 | `r`      | Rescan and redraw now (the list also self-refreshes) |
 | `a`      | Kill a custom port (prompts for the number) |
 | `q`      | Quit the picker                           |
