@@ -57,7 +57,6 @@ from pkport.main import (
     scan_ports,
     select_row,
     validate_port,
-    STYLE,
 )
 from pkport.ui import HINT
 
@@ -486,13 +485,8 @@ def test_list_plain_header_matches_row_width(monkeypatch):
     _check(len(header) == len(row), f"header and row widths differ: {header!r} vs {row!r}")
 
 
-def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None):
-    """Run the picker headlessly, feeding `keys`; return (result, live choices).
-
-    The choices are read from the control after the run, because the `p` and `g`
-    toggles replace the list rather than mutating the titles passed in.
-    """
-    captured = {}
+def _spy_on_select(monkeypatch, captured):
+    """Wrap questionary.select so the run's InquirerControl (and Question) land in `captured`."""
     real_select = questionary.select
 
     def spy(message, choices, **kwargs):
@@ -502,9 +496,21 @@ def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None):
             for window in question.application.layout.find_all_windows()
             if isinstance(window.content, InquirerControl)
         )
+        captured["question"] = question
         return question
 
     monkeypatch.setattr("pkport.main.questionary.select", spy)
+
+
+def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None, capture=None):
+    """Run the picker headlessly, feeding `keys`; return (result, live choices).
+
+    The choices are read from the control after the run, because the `p` and `g`
+    toggles replace the list rather than mutating the titles passed in. Pass `capture`
+    to also receive the questionary Question in `capture["question"]`.
+    """
+    captured = capture if capture is not None else {}
+    _spy_on_select(monkeypatch, captured)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(keys)
         result = select_row(
@@ -1944,18 +1950,7 @@ def _drive_paused(monkeypatch, chunks, rows, project=None):
     it is Alt-something, so `\\x1bq` sent as one string is read as a single Alt+q.
     """
     captured = {}
-    real_select = questionary.select
-
-    def spy(message, choices, **kwargs):
-        question = real_select(message, choices=choices, **kwargs)
-        captured["ic"] = next(
-            window.content
-            for window in question.application.layout.find_all_windows()
-            if isinstance(window.content, InquirerControl)
-        )
-        return question
-
-    monkeypatch.setattr("pkport.main.questionary.select", spy)
+    _spy_on_select(monkeypatch, captured)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         def feeder():
             for chunk in chunks:
@@ -2057,52 +2052,46 @@ def test_a_query_that_matches_nothing_shows_every_row(monkeypatch):
     _check(len(titles) == 3, f"expected a fail-open rather than a dead list, got: {titles!r}")
 
 
-def test_search_box_shows_the_hint_when_idle():
-    tokens = _search_box_tokens({"query": "", "filtering": False, "query_missed": False})
+@pytest.mark.parametrize(
+    ("state", "expected_style", "expected_text"),
+    [
+        (
+            {"query": "", "filtering": False, "query_missed": False},
+            "class:searchbox-idle",
+            "type to filter",
+        ),
+        (
+            {"query": "po", "filtering": True, "query_missed": False},
+            "class:searchbox-active",
+            "/ po▏",
+        ),
+        (
+            {"query": "po", "filtering": False, "query_missed": False},
+            "class:searchbox",
+            "/ po",
+        ),
+        (
+            {"query": "zzz", "filtering": True, "query_missed": True},
+            "class:searchbox-miss",
+            "no match",
+        ),
+    ],
+    ids=["idle", "typing", "committed", "miss"],
+)
+def test_search_box_tokens(state, expected_style, expected_text):
+    tokens = _search_box_tokens(state)
 
-    _check("type to filter" in tokens[0][1], f"got: {tokens!r}")
-
-
-def test_search_box_shows_the_query_with_a_caret_while_typing():
-    tokens = _search_box_tokens({"query": "po", "filtering": True, "query_missed": False})
-
-    _check(tokens[0][1] == "/ po▏", f"got: {tokens!r}")
-    _check(tokens[0][0] == "class:searchbox-active", f"got: {tokens!r}")
-
-
-def test_search_box_keeps_the_query_after_it_is_committed():
-    tokens = _search_box_tokens({"query": "po", "filtering": False, "query_missed": False})
-
-    _check(tokens[0][1] == "/ po", f"got: {tokens!r}")
-    _check(tokens[0][0] == "class:searchbox", f"got: {tokens!r}")
-
-
-def test_search_box_reports_no_match():
-    tokens = _search_box_tokens({"query": "zzz", "filtering": True, "query_missed": True})
-
-    _check(tokens[0][0] == "class:searchbox-miss", f"got: {tokens!r}")
-    _check(any("no match" in token[1] for token in tokens), f"got: {tokens!r}")
-
-
-def _capture_question(monkeypatch, keys, rows):
-    """Run the picker once and hand back the questionary Question it built."""
-    captured = {}
-    real_select = questionary.select
-
-    def spy(message, choices, **kwargs):
-        question = real_select(message, choices=choices, **kwargs)
-        captured["question"] = question
-        return question
-
-    monkeypatch.setattr("pkport.main.questionary.select", spy)
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-        pipe.send_text(keys)
-        select_row(rows, rescan=lambda show_paths: rows)
-    return captured["question"]
+    _check(tokens[0][0] == expected_style, f"expected {expected_style}, got: {tokens!r}")
+    _check(
+        any(expected_text in token[1] for token in tokens),
+        f"expected {expected_text!r}, got: {tokens!r}",
+    )
 
 
 def test_the_search_box_sits_above_the_rows(monkeypatch):
-    question = _capture_question(monkeypatch, "q", _query_rows())
+    captured = {}
+    _drive_select_row(monkeypatch, "q", _query_rows(), capture=captured)
+    question = captured["question"]
 
     kinds = []
     for window in question.application.layout.find_all_windows():
