@@ -250,6 +250,8 @@
 - Verified the box by rendering the picker headlessly into a `PlainTextOutput` and reading the
   drawn screen, rather than assuming `Frame` looks right: `┌────| filter |────┐` with the query
   inside, above the rows. 148 → 154 tests.
+## 2026-12-13
+
 - Implemented #27: `--json` prints the listing as an array of row objects built from `PortRow`,
   so scripts stop parsing column positions. `--paths` was added because the issue referred to it
   as though it existed — the CLI had no way to ask for paths at all — and it feeds both the
@@ -261,3 +263,13 @@
 - Verified against the real machine, not only in tests: `pkport -l --json` emits 44 rows that
   `json.loads` accepts, and the empty case prints `[]` rather than prose. 154 → 166 tests, and
   the schema is now documented in the README as the issue required.
+- Implemented #28: `--sort port|cpu|name` orders the listing and the picker's initial order.
+  `cpu` sorts descending with unreadable samples last - a denied read must not rank as an idle
+  process - and every key breaks ties by port ascending, which is what stops the list
+  reshuffling itself between scans as the samples move. The picker needed no new machinery for
+  the pointer: `rerender()` already remaps by port, so a re-sort under a live tick keeps the
+  pointer on the process it was on.
+- Verified against the real machine: `pkport -l --json --sort cpu` returns the samples in
+  descending order with the unknowns at the end. 168 -> 180 tests, covering each key, the ties,
+  the `None` case, the grouped row ordering by its lowest port, and the pointer staying on the
+  same port across a refresh.

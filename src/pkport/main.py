@@ -269,6 +269,39 @@ def prompt_custom_port() -> int | None:
 
 
 _T = TypeVar("_T")
+_RowT = TypeVar("_RowT", bound=Row)
+
+# The orders the listing and the picker can start in.
+SORT_KEYS = ("port", "cpu", "name")
+
+
+def sort_rows(rows: Sequence[_RowT], key: str = "port") -> list[_RowT]:
+    """Order rows for display.
+
+    `cpu` is descending, and an unreadable sample sorts last rather than as zero — otherwise a
+    denied read would rank as an idle process. Every key breaks ties by port ascending, which
+    is what stops the list reordering itself between scans as the samples move.
+    """
+
+    def port_key(row: _RowT) -> int:
+        return min(row_ports(row))
+
+    if key == "cpu":
+
+        def cpu_key(row: _RowT) -> tuple[int, float, int]:
+            if row.cpu is None:
+                return (1, 0.0, port_key(row))
+            return (0, -row.cpu, port_key(row))
+
+        return sorted(rows, key=cpu_key)
+
+    if key == "name":
+        return sorted(
+            rows,
+            key=lambda row: (", ".join(sorted(row.names)).lower(), port_key(row)),
+        )
+
+    return sorted(rows, key=port_key)
 
 
 def _safe_attr(read: Callable[[], _T]) -> _T | None:
@@ -789,9 +822,11 @@ def select_row(
     refresh_cpu: Callable[[], dict[int, float]] | None = None,
     project: Path | None = None,
     show_paths: bool = False,
+    sort: str = "port",
 ) -> list[Row] | CustomPortRequest | None:
     state: dict = {
         "show_paths": show_paths,
+        "sort": sort,
         "grouped": False,
         "filter_cwd": False,
         "filter_fell_back": False,
@@ -828,7 +863,8 @@ def select_row(
                 state["query_missed"] = bool(rows)
         visible: list[Row] = []
         visible.extend(group_by_process(rows) if state["grouped"] else rows)
-        return visible
+        # sorted last, after grouping, so a grouped row orders by its own ports and cpu
+        return sort_rows(visible, state["sort"])
 
     def is_marked(row: Row) -> bool:
         if not row.pids:
@@ -1220,7 +1256,10 @@ def print_rows(rows: list[PortRow], show_paths: bool = False, note: str = "") ->
 
 
 def interactive_tui(
-    subtitle: str, project: Path | None = None, show_paths: bool = False
+    subtitle: str,
+    project: Path | None = None,
+    show_paths: bool = False,
+    sort: str = "port",
 ) -> None:
     print_banner(subtitle)
     cache = ProcCache()
@@ -1249,6 +1288,7 @@ def interactive_tui(
             refresh_cpu=lambda: _sample_cpu(cache),
             project=project,
             show_paths=show_paths,
+            sort=sort,
         )
         if picked is None:
             print_cancelled()
@@ -1299,7 +1339,10 @@ def interactive_tui(
 
 
 def list_plain(
-    show_paths: bool = False, project: Path | None = None, as_json: bool = False
+    show_paths: bool = False,
+    project: Path | None = None,
+    as_json: bool = False,
+    sort: str = "port",
 ) -> None:
     rows = scan_ports(collect_paths=show_paths)
     if not rows:
@@ -1324,18 +1367,24 @@ def list_plain(
                 ),
                 err=as_json,
             )
+    rows = sort_rows(rows, sort)
     if as_json:
         click.echo(json.dumps([row_payload(row, show_paths) for row in rows], indent=2))
         return
     print_rows(rows, show_paths, note)
 
 
-def run(subtitle: str, project: Path | None = None, show_paths: bool = False) -> None:
+def run(
+    subtitle: str,
+    project: Path | None = None,
+    show_paths: bool = False,
+    sort: str = "port",
+) -> None:
     if sys.stdin.isatty() and sys.stdout.isatty():
-        interactive_tui(subtitle, project=project, show_paths=show_paths)
+        interactive_tui(subtitle, project=project, show_paths=show_paths, sort=sort)
     else:
         print_banner(subtitle)
-        list_plain(show_paths=show_paths, project=project)
+        list_plain(show_paths=show_paths, project=project, sort=sort)
 
 
 def kill_port_flow(port: int, assume_yes: bool) -> int:
@@ -1382,13 +1431,21 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
     help="Print the listing as JSON, always taking the non-interactive path.",
 )
 @click.option(
+    "--sort",
+    "sort_key",
+    type=click.Choice(SORT_KEYS, case_sensitive=False),
+    default="port",
+    show_default=True,
+    help="Order the listing, and the picker's initial order.",
+)
+@click.option(
     "--kill", "-k",
     type=click.IntRange(1, 65535),
     help="Kill the TCP process listening on PORT.",
 )
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
-def main(ctx, list_, kill, yes, filter_cwd, paths, as_json):
+def main(ctx, list_, kill, yes, filter_cwd, paths, as_json, sort_key):
     """Discover and kill dev server ports"""
     project = project_root() if filter_cwd else None
     if as_json and kill is not None:
@@ -1396,11 +1453,11 @@ def main(ctx, list_, kill, yes, filter_cwd, paths, as_json):
     if list_ or as_json:
         if not as_json:
             print_banner("Listening TCP ports")
-        list_plain(show_paths=paths, project=project, as_json=as_json)
+        list_plain(show_paths=paths, project=project, as_json=as_json, sort=sort_key)
         ctx.exit()
     if kill is not None:
         ctx.exit(kill_port_flow(kill, yes))
-    run("Discover and kill dev server ports", project=project, show_paths=paths)
+    run("Discover and kill dev server ports", project=project, show_paths=paths, sort=sort_key)
 
 
 if __name__ == "__main__":

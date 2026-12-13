@@ -400,7 +400,7 @@ the choice list. Three things are worth knowing:
   `ui.STYLE`, with `searchbox`, `searchbox-active`, `searchbox-idle` and `searchbox-miss` for
   the contents. A bordered box is what makes the mode legible; colour alone was not enough.
 
-## 2026-12-06 — JSON is built from the row model, and a set is never null
+## 2026-12-13 — JSON is built from the row model, and a set is never null
 
 `--json` exists because the only machine-readable output was a fixed-width table, so scripts
 parsed column positions — and those move whenever a column is added, as the `USER`/`CPU` work
@@ -429,3 +429,31 @@ Emitting a second object shape for it would have been a schema nobody asked to r
 `--paths` was added rather than assumed: the issue referred to it as an existing flag, but the
 CLI had no way to request paths at all — the `p` key was TUI-only. It now feeds both renderers,
 and seeds the picker's PATH column so a scripted `pkport --paths` is not a silent no-op.
+
+## 2026-12-13 — Sorting is a view concern, and cpu puts the unknowns last
+
+Rows were always port-ordered because that is how the scan builds them, and the other question a
+developer asks — which of these is eating the machine — had no answer short of reading the CPU
+column by eye.
+
+Sorting happens in `view()` and `list_plain()` through one `sort_rows()`, not in the scan. That
+matters twice over. The picker's rescan returns port-ordered rows every couple of seconds, so a
+sort applied at scan time would be undone by the next tick; applied at view time it survives. And
+the sort runs *after* `group_by_process()`, so a grouped row orders by its own lowest port
+instead of the groups being re-sorted by port behind your back.
+
+`cpu` sorts descending with `None` last. The tempting key — `-(row.cpu or 0.0)` — ranks a denied
+read as an idle process, which is exactly the ambiguity the `?` marker exists to prevent. Only
+`cpu` has a non-default direction; `port` and `name` ascend.
+
+Every key breaks ties by port ascending. Without it, two processes sitting at the same CPU would
+swap places each time the samples were re-read, and the list would look like it was jittering on
+its own.
+
+The picker needed no new machinery for the pointer note in the issue. `rerender()` already
+remaps the pointed row by port through `_selectable_index(choices, keep)` — the same rule the
+refresh work needed — so re-sorting under a live tick keeps the pointer on the process it was on.
+A test changes the order between scans and asserts the pick still lands on 8080.
+
+`name` was written as "possibly" in the issue and is included: it is cheap, and scrolling a long
+list by process is a real use. Ties fall back to port, as everywhere else.

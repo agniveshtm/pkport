@@ -58,6 +58,7 @@ from pkport.main import (
     resolve_port,
     scan_ports,
     select_row,
+    sort_rows,
     validate_port,
 )
 from pkport.ui import HINT
@@ -505,7 +506,14 @@ def _spy_on_select(monkeypatch, captured):
 
 
 def _drive_select_row(
-    monkeypatch, keys, rows, rescan=None, project=None, capture=None, show_paths=False
+    monkeypatch,
+    keys,
+    rows,
+    rescan=None,
+    project=None,
+    capture=None,
+    show_paths=False,
+    sort="port",
 ):
     """Run the picker headlessly, feeding `keys`; return (result, live choices).
 
@@ -522,6 +530,7 @@ def _drive_select_row(
             rescan=rescan or (lambda show_paths: rows),
             project=project,
             show_paths=show_paths,
+            sort=sort,
         )
     return result, captured["ic"].choices
 
@@ -1394,7 +1403,9 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
 
     picks = {"n": 0}
 
-    def fake_select(rows, rescan=None, refresh_cpu=None, project=None, show_paths=False):
+    def fake_select(
+        rows, rescan=None, refresh_cpu=None, project=None, show_paths=False, sort="port"
+    ):
         picks["n"] += 1
         return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
 
@@ -2293,3 +2304,138 @@ def test_select_row_starts_without_the_path_column(monkeypatch):
         not _title(choices[0]).endswith("PATH"),
         f"PATH must stay opt-in, got: {_title(choices[0])!r}",
     )
+
+def _listing_output(monkeypatch, **kwargs):
+    messages = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kw: messages.append(msg))
+    rows = [
+        PortRow(port=9000, pids={1}, names={"alpha"}, cpu=0.0),
+        PortRow(port=3000, pids={2}, names={"zulu"}, cpu=9.0),
+    ]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    list_plain(**kwargs)
+    return messages
+
+
+def test_sort_rows_by_cpu_is_descending_with_unknowns_last():
+    rows = [
+        PortRow(port=3000, cpu=None),
+        PortRow(port=8080, cpu=0.0),
+        PortRow(port=5000, cpu=42.0),
+    ]
+
+    ordered = [row.port for row in sort_rows(rows, "cpu")]
+
+    # an unreadable sample must not masquerade as idle
+    _check(ordered == [5000, 8080, 3000], f"got: {ordered!r}")
+
+
+def test_sort_rows_by_cpu_breaks_ties_by_port():
+    rows = [PortRow(port=port, cpu=2.0) for port in (9000, 3000, 6000)]
+
+    ordered = [row.port for row in sort_rows(rows, "cpu")]
+
+    _check(ordered == [3000, 6000, 9000], f"expected port ascending on ties, got: {ordered!r}")
+
+
+def test_sort_rows_by_cpu_breaks_unknown_ties_by_port():
+    rows = [PortRow(port=port, cpu=None) for port in (9000, 3000)]
+
+    ordered = [row.port for row in sort_rows(rows, "cpu")]
+
+    _check(ordered == [3000, 9000], f"got: {ordered!r}")
+
+
+def test_sort_rows_by_name():
+    rows = [
+        PortRow(port=3000, names={"node"}),
+        PortRow(port=8080, names={"Code.exe"}),
+        PortRow(port=5000, names={"python"}),
+    ]
+
+    ordered = [row.port for row in sort_rows(rows, "name")]
+
+    # case-insensitive: Code.exe, node, python
+    _check(ordered == [8080, 3000, 5000], f"got: {ordered!r}")
+
+
+def test_sort_rows_defaults_to_port():
+    rows = [PortRow(port=port) for port in (9000, 3000)]
+
+    _check([row.port for row in sort_rows(rows)] == [3000, 9000], "default must be port")
+
+
+def test_sorts_a_grouped_row_by_its_lowest_port():
+    group = ProcessRow(pids={111}, ports={5000, 3000}, names={"node"})
+
+    _check([row for row in sort_rows([group], "port")] == [group], "a lone group sorts stably")
+    _check(min(row_ports(sort_rows([group], "port")[0])) == 3000, "expected the lowest port")
+
+
+def test_default_listing_order_matches_an_explicit_port_sort(monkeypatch):
+    default = _listing_output(monkeypatch)
+    explicit = _listing_output(monkeypatch, sort="port")
+
+    _check(default == explicit, f"default must equal --sort port, got: {default!r} vs {explicit!r}")
+    _check("3000" in default[1], f"expected 3000 first, got: {default!r}")
+
+
+def test_list_plain_sorts_by_cpu(monkeypatch):
+    messages = _listing_output(monkeypatch, sort="cpu")
+
+    _check("3000" in messages[1], f"expected the busier port first, got: {messages!r}")
+
+
+def test_cli_sort_cpu_orders_the_table(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={1}, names={"alpha"}, cpu=0.0),
+        PortRow(port=8080, pids={2}, names={"beta"}, cpu=9.9),
+    ]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+
+    result = CliRunner().invoke(main, ["-l", "--sort", "cpu"])
+
+    _check(result.exit_code == 0, f"expected exit 0, got: {result.exit_code}")
+    _check(
+        result.output.index("8080") < result.output.index("3000"),
+        f"expected 8080 before 3000, got: {result.output!r}",
+    )
+
+
+def test_cli_sort_rejects_an_unknown_key(monkeypatch):
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: [])
+
+    result = CliRunner().invoke(main, ["-l", "--sort", "memory"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+
+
+def test_select_row_starts_sorted_by_cpu(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"alpha"}, cpu=0.0),
+        PortRow(port=8080, pids={222}, names={"beta"}, cpu=9.9),
+    ]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows, sort="cpu")
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check("8080" in titles[0], f"expected 8080 first, got: {titles!r}")
+
+
+def test_resorting_keeps_the_pointer_on_the_same_port(monkeypatch):
+    # cpu samples move between scans, so the order changes; the pointer must follow the port
+    rows = [
+        PortRow(port=3000, pids={111}, names={"alpha"}, cpu=9.0),
+        PortRow(port=8080, pids={222}, names={"beta"}, cpu=1.0),
+    ]
+    refreshed = [
+        PortRow(port=3000, pids={111}, names={"alpha"}, cpu=0.1),
+        PortRow(port=8080, pids={222}, names={"beta"}, cpu=5.0),
+    ]
+
+    result, _ = _drive_select_row(
+        monkeypatch, "\x0er\r", rows, rescan=lambda show_paths: refreshed, sort="cpu"
+    )
+
+    # down was on 8080 while it sorted second; after the refresh it sorts first
+    _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")

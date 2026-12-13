@@ -9,6 +9,9 @@ and `pkport.exe`.
 
 ### Added
 
+- `--sort port|cpu|name` orders the listing and the picker's initial order. `cpu` sorts
+  descending with unreadable samples last, and every key breaks ties by port so the list does not
+  reshuffle itself between scans. The default order is unchanged.
 - `--json` prints the listing as an array of row objects for scripting, so consumers no longer
   parse column positions. `--paths` adds each process's executable path, and also works with the
   plain table. Unreadable values stay `null` (and sets stay empty lists) rather than becoming

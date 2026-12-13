@@ -136,6 +136,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `pkport --list` / `-l`  | List all listening TCP ports with PID and process name   |
 | `pkport --filter-cwd`   | Keep only processes whose working directory or executable is in this project |
 | `pkport --json`         | Print the listing as JSON (always the non-interactive path) |
+| `pkport --sort KEY`     | Order the listing and the picker's initial order: `port` (default), `cpu`, `name` |
 | `pkport --paths`        | Include each process's executable path                   |
 | `pkport --kill PORT` / `-k PORT` | Kill the process listening on `PORT`          |
 | `pkport -y` / `--yes`   | Skip the confirmation prompt (used with `--kill`)        |
@@ -197,6 +198,20 @@ Two rules the shape follows on purpose:
 
 `--kill` is not JSON: it reports through its exit code, so `-k` with `--json` is a usage error
 rather than a silent mix of formats.
+
+### Ordering
+
+`--sort` orders both the table and the picker's initial order:
+
+| Key | Order |
+| --- | --- |
+| `port` (default) | ascending, byte-identical to the output before this flag existed |
+| `cpu` | descending, with unreadable samples **last** |
+| `name` | case-insensitive process name, then port |
+
+Every key breaks ties by port ascending, so a list sorted by CPU does not reshuffle itself
+between scans when two processes sit at the same number. An unreadable sample sorts last rather
+than as `0.0`, because a denied read is not an idle process.
 
 ## Benchmark
 
