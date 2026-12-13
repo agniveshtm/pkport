@@ -1,4 +1,5 @@
 import io
+import json
 # only to name TimeoutExpired; no process is ever started here
 import subprocess  # nosec B404
 import sys
@@ -52,6 +53,7 @@ from pkport.main import (
     kill_rows,
     list_plain,
     row_ports,
+    row_payload,
     main,
     resolve_port,
     scan_ports,
@@ -502,7 +504,9 @@ def _spy_on_select(monkeypatch, captured):
     monkeypatch.setattr("pkport.main.questionary.select", spy)
 
 
-def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None, capture=None):
+def _drive_select_row(
+    monkeypatch, keys, rows, rescan=None, project=None, capture=None, show_paths=False
+):
     """Run the picker headlessly, feeding `keys`; return (result, live choices).
 
     The choices are read from the control after the run, because the `p` and `g`
@@ -514,7 +518,10 @@ def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None, captur
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(keys)
         result = select_row(
-            rows, rescan=rescan or (lambda show_paths: rows), project=project
+            rows,
+            rescan=rescan or (lambda show_paths: rows),
+            project=project,
+            show_paths=show_paths,
         )
     return result, captured["ic"].choices
 
@@ -1387,7 +1394,7 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
 
     picks = {"n": 0}
 
-    def fake_select(rows, rescan=None, refresh_cpu=None, project=None):
+    def fake_select(rows, rescan=None, refresh_cpu=None, project=None, show_paths=False):
         picks["n"] += 1
         return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
 
@@ -2126,3 +2133,163 @@ def test_the_search_box_renders_bordered_and_titled():
     _check("┌" in text and "└" in text, f"expected a drawn border, got: {text[-300:]!r}")
 
 
+
+
+def test_row_payload_has_the_documented_shape():
+    row = PortRow(port=3000, pids={111, 222}, names={"node"}, users={"agniv"}, cpu=1.5)
+
+    payload = row_payload(row)
+
+    _check(
+        payload
+        == {
+            "port": 3000,
+            "pids": [111, 222],
+            "names": ["node"],
+            "users": ["agniv"],
+            "cpu": 1.5,
+        },
+        f"unexpected payload: {payload!r}",
+    )
+
+
+def test_row_payload_keeps_an_unknown_cpu_as_null():
+    payload = row_payload(PortRow(port=3000, pids={111}, names={"node"}))
+
+    _check(payload["cpu"] is None, f"expected null style cpu, got: {payload['cpu']!r}")
+
+
+def test_row_payload_uses_empty_lists_not_null_for_unreadable_sets():
+    # a process genuinely named "?" must stay distinguishable from a denied one
+    payload = row_payload(PortRow(port=3000))
+
+    _check(payload["pids"] == [], f"expected an empty pids list, got: {payload['pids']!r}")
+    _check(payload["names"] == [], f"expected an empty names list, got: {payload['names']!r}")
+    _check(payload["users"] == [], f"expected an empty users list, got: {payload['users']!r}")
+
+
+def test_row_payload_includes_paths_only_when_requested():
+    row = PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})
+
+    _check("paths" not in row_payload(row), "paths must be opt-in")
+
+    payload = row_payload(row, show_paths=True)
+    _check(payload["paths"] == [r"C:\node.exe"], f"unexpected paths: {payload['paths']!r}")
+
+
+def test_row_payload_does_not_leak_presentation():
+    # the warning marker and the column padding belong to format_row, not to JSON
+    dumped = json.dumps(row_payload(PortRow(port=135, pids={4}, names={"System"})), ensure_ascii=False)
+
+    _check(dumped.isascii(), f"presentation must not leak into JSON, got: {dumped!r}")
+
+
+def test_list_plain_json_is_parseable(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"node"}, users={"agniv"}, cpu=1.5)]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    messages = _record_echo(monkeypatch)
+
+    list_plain(as_json=True)
+
+    payload = json.loads("".join(messages))
+    _check(len(payload) == 1 and payload[0]["port"] == 3000, f"unexpected payload: {payload!r}")
+
+
+def test_list_plain_json_prints_an_empty_array(monkeypatch):
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: [])
+    messages = _record_echo(monkeypatch)
+
+    list_plain(as_json=True)
+
+    _check(json.loads("".join(messages)) == [], f"expected [], got: {messages!r}")
+
+
+def test_list_plain_json_keeps_the_fallback_note_off_stdout(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda **_: [PortRow(port=5432, pids={222}, names={"postgres"})],
+    )
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None)
+    )
+    streams = {"out": [], "err": []}
+
+    def echo(msg="", err=False, **kwargs):
+        streams["err" if err else "out"].append(msg)
+
+    monkeypatch.setattr("pkport.main.click.echo", echo)
+
+    list_plain(project=tmp_path.resolve(), as_json=True)
+
+    rows = json.loads("".join(streams["out"]))
+    _check(len(rows) == 1, f"stdout must stay parseable, got: {streams['out']!r}")
+    _check(
+        any("showing all ports" in m for m in streams["err"]),
+        f"expected the note on stderr, got: {streams['err']!r}",
+    )
+
+
+def test_cli_json_implies_the_listing(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+
+    result = CliRunner().invoke(main, ["--json"])
+
+    _check(result.exit_code == 0, f"expected exit 0, got: {result.exit_code}")
+    payload = json.loads(result.output)
+    _check(payload[0]["port"] == 3000, f"unexpected payload: {payload!r}")
+
+
+def test_cli_json_prints_no_banner(monkeypatch):
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda **_: [PortRow(port=3000, pids={111}, names={"node"})],
+    )
+
+    result = CliRunner().invoke(main, ["-l", "--json"])
+
+    _check(result.output.lstrip().startswith("["), f"expected raw JSON, got: {result.output[:80]!r}")
+
+
+def test_cli_json_adds_paths_when_asked(monkeypatch):
+    row = PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: [row])
+
+    result = CliRunner().invoke(main, ["-l", "--json", "--paths"])
+
+    payload = json.loads(result.output)
+    _check(payload[0]["paths"] == [r"C:\node.exe"], f"unexpected payload: {payload!r}")
+
+
+def test_cli_json_refuses_to_describe_a_kill(monkeypatch):
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda **_: [PortRow(port=8080, pids={123}, names={"node"})],
+    )
+
+    result = CliRunner().invoke(main, ["-k", "8080", "-y", "--json"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+    _check("--json describes the listing" in result.output, f"got: {result.output!r}")
+
+def test_select_row_can_start_with_the_path_column(monkeypatch):
+    # `pkport --paths` on a TTY must seed the picker, not be a silent no-op
+    rows = [PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows, show_paths=True)
+
+    _check(
+        _title(choices[0]).endswith("PATH"),
+        f"expected the PATH column from the start, got: {_title(choices[0])!r}",
+    )
+
+
+def test_select_row_starts_without_the_path_column(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows)
+
+    _check(
+        not _title(choices[0]).endswith("PATH"),
+        f"PATH must stay opt-in, got: {_title(choices[0])!r}",
+    )

@@ -399,3 +399,33 @@ the choice list. Three things are worth knowing:
 - Border and title colours come from the `frame`, `frame.border` and `frame.label` classes in
   `ui.STYLE`, with `searchbox`, `searchbox-active`, `searchbox-idle` and `searchbox-miss` for
   the contents. A bordered box is what makes the mode legible; colour alone was not enough.
+
+## 2026-12-06 — JSON is built from the row model, and a set is never null
+
+`--json` exists because the only machine-readable output was a fixed-width table, so scripts
+parsed column positions — and those move whenever a column is added, as the `USER`/`CPU` work
+demonstrated. The payload is generated from `PortRow`, never by parsing `format_row()`: column
+order, padding and the `⚠` marker are presentation, and any of them leaking into the schema
+would couple a consumer to a layout decision.
+
+Three shape choices worth recording, two of which differ from the issue's wording:
+
+- **A set renders as a sorted list and stays empty when nothing was read — it is not null.**
+  The issue said unreadable values stay `null`. For `cpu` that is exactly right and that is what
+  happens. For `pids`/`names`/`users`/`paths` the underlying value is a set, and an empty list
+  already carries the distinction the issue was after: a process genuinely named `?` renders as
+  `["?"]` while a denied name renders as `[]`. Null would make "we read nothing" and "there is
+  nothing to read" the same value, which is the ambiguity the change exists to remove.
+- **`cpu` is the only nullable field.** A denied read and a genuine `0.0` are different facts,
+  and the old table collapsed both into `?` and `0.0%`.
+- **`--json` implies the listing and suppresses the banner.** A logo above the array is not
+  JSON. Any warning that would otherwise sit on stdout — the project filter's fail-open note —
+  goes to stderr instead, so `| jq` never sees prose.
+
+`-k` with `--json` is a usage error rather than a silent mix of formats. A kill has no row
+array to describe; it reports through its exit code, which 0.5.0 already made meaningful.
+Emitting a second object shape for it would have been a schema nobody asked to review.
+
+`--paths` was added rather than assumed: the issue referred to it as an existing flag, but the
+CLI had no way to request paths at all — the `p` key was TUI-only. It now feeds both renderers,
+and seeds the picker's PATH column so a scripted `pkport --paths` is not a silent no-op.

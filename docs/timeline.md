@@ -250,3 +250,14 @@
 - Verified the box by rendering the picker headlessly into a `PlainTextOutput` and reading the
   drawn screen, rather than assuming `Frame` looks right: `┌────| filter |────┐` with the query
   inside, above the rows. 148 → 154 tests.
+- Implemented #27: `--json` prints the listing as an array of row objects built from `PortRow`,
+  so scripts stop parsing column positions. `--paths` was added because the issue referred to it
+  as though it existed — the CLI had no way to ask for paths at all — and it feeds both the
+  table and the JSON. Unknown `cpu` stays `null`; unreadable sets stay empty lists, which is
+  what keeps a process genuinely named `?` distinguishable from a denied one.
+- `--json` implies the listing and suppresses the banner, and the project filter's fail-open
+  note moves to stderr so `| jq` never sees prose. `-k` with `--json` is a usage error: a kill
+  has no row array to describe and already reports through its exit code.
+- Verified against the real machine, not only in tests: `pkport -l --json` emits 44 rows that
+  `json.loads` accepts, and the empty case prints `[]` rather than prose. 154 → 166 tests, and
+  the schema is now documented in the README as the issue required.

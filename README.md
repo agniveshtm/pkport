@@ -135,6 +135,8 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `pkport`                | Launch the interactive TUI (or plain list if not a TTY)  |
 | `pkport --list` / `-l`  | List all listening TCP ports with PID and process name   |
 | `pkport --filter-cwd`   | Keep only processes whose working directory or executable is in this project |
+| `pkport --json`         | Print the listing as JSON (always the non-interactive path) |
+| `pkport --paths`        | Include each process's executable path                   |
 | `pkport --kill PORT` / `-k PORT` | Kill the process listening on `PORT`          |
 | `pkport -y` / `--yes`   | Skip the confirmation prompt (used with `--kill`)        |
 | `pkport --version`      | Print the installed version                              |
@@ -152,6 +154,49 @@ pkport -k 8080 -y     # kill whatever is on port 8080, no questions asked
 | `0` | A process was terminated |
 | `1` | Nothing to kill — not listening, no PID, or already gone |
 | `2` | Found but not killed — protected, permission denied, declined, or no terminal for confirmation |
+
+### JSON output
+
+`pkport --json` prints the listing as an array of objects, so scripts no longer parse column
+positions. It always takes the non-interactive path, and the banner is suppressed so stdout is
+nothing but JSON.
+
+```bash
+pkport -l --json | jq '.[] | select(.port == 3000)'
+pkport -l --json --paths | jq -r '.[] | [.port, .names[0], .paths[0]] | @tsv'
+```
+
+```json
+[
+  {
+    "port": 3000,
+    "pids": [111],
+    "names": ["node"],
+    "users": ["agniv"],
+    "cpu": 1.5
+  }
+]
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `port` | number | the listening TCP port |
+| `pids` | number[] | every pid holding the port, sorted |
+| `names` | string[] | process names, sorted |
+| `users` | string[] | process owners, sorted |
+| `cpu` | number or `null` | summed over the row's pids; `null` when it could not be read |
+| `paths` | string[] | only with `--paths`, omitted otherwise |
+
+Two rules the shape follows on purpose:
+
+- **A set is a list, never `null`.** Nothing readable is an empty list, which keeps a process
+  genuinely named `?` distinguishable from one whose name was denied. Only `cpu` is nullable,
+  because "could not read it" and "read it as `0.0`" are different facts.
+- **Presentation does not leak.** Column order, padding and the `⚠` marker belong to the table
+  renderer; the payload is built from the row model.
+
+`--kill` is not JSON: it reports through its exit code, so `-k` with `--json` is a usage error
+rather than a silent mix of formats.
 
 ## Benchmark
 

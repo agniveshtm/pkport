@@ -1,3 +1,4 @@
+import json
 import shutil
 # bandit flags any subprocess import; the one call below has a fixed argv and no shell
 import subprocess  # nosec B404
@@ -79,6 +80,27 @@ def _matches_query(row: Row, query: str) -> bool:
     fields.extend(row.users)
     fields.extend(row.containers)
     return any(needle in field.lower() for field in fields)
+
+
+def row_payload(row: PortRow, show_paths: bool = False) -> dict:
+    """The machine-readable form of a row.
+
+    Built from the model, never from the table: column order, widths and the ⚠ marker are
+    presentation and must not leak into JSON. A set renders as a sorted list and stays empty
+    rather than null when nothing could be read, so a process genuinely named `?` is still
+    distinguishable from one whose name was denied. Only `cpu` is nullable, because "could not
+    read it" and "read it as 0.0" are different facts.
+    """
+    payload = {
+        "port": row.port,
+        "pids": sorted(row.pids),
+        "names": sorted(row.names),
+        "users": sorted(row.users),
+        "cpu": row.cpu,
+    }
+    if show_paths:
+        payload["paths"] = sorted(row.paths)
+    return payload
 
 
 def _search_box_tokens(state: dict) -> StyleAndTextTuples:
@@ -766,9 +788,10 @@ def select_row(
     rescan: Callable[[bool], list[PortRow]] | None = None,
     refresh_cpu: Callable[[], dict[int, float]] | None = None,
     project: Path | None = None,
+    show_paths: bool = False,
 ) -> list[Row] | CustomPortRequest | None:
     state: dict = {
-        "show_paths": False,
+        "show_paths": show_paths,
         "grouped": False,
         "filter_cwd": False,
         "filter_fell_back": False,
@@ -1196,11 +1219,13 @@ def print_rows(rows: list[PortRow], show_paths: bool = False, note: str = "") ->
         click.echo(format_row(row, show_paths))
 
 
-def interactive_tui(subtitle: str, project: Path | None = None) -> None:
+def interactive_tui(
+    subtitle: str, project: Path | None = None, show_paths: bool = False
+) -> None:
     print_banner(subtitle)
     cache = ProcCache()
     while True:
-        rows = scan_ports(cache=cache)
+        rows = scan_ports(collect_paths=show_paths, cache=cache)
         if not rows:
             click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
             return
@@ -1223,6 +1248,7 @@ def interactive_tui(subtitle: str, project: Path | None = None) -> None:
             # CPU-only: skips the per-process name/owner reads a full scan repeats
             refresh_cpu=lambda: _sample_cpu(cache),
             project=project,
+            show_paths=show_paths,
         )
         if picked is None:
             print_cancelled()
@@ -1272,10 +1298,15 @@ def interactive_tui(subtitle: str, project: Path | None = None) -> None:
             click.echo(click.style(result.message, fg=result.color))
 
 
-def list_plain(show_paths: bool = False, project: Path | None = None) -> None:
+def list_plain(
+    show_paths: bool = False, project: Path | None = None, as_json: bool = False
+) -> None:
     rows = scan_ports(collect_paths=show_paths)
     if not rows:
-        click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
+        if as_json:
+            click.echo("[]")
+        else:
+            click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
         return
     note = ""
     if project is not None:
@@ -1284,22 +1315,27 @@ def list_plain(show_paths: bool = False, project: Path | None = None) -> None:
             rows = matching
             note = "[project]"
         else:
-            # fail open, and say so rather than print a table that silently ignored the flag
+            # fail open, and say so rather than print a table that silently ignored the flag;
+            # in JSON mode it goes to stderr so stdout stays parseable
             click.echo(
                 click.style(
                     "No listening process belongs to this project; showing all ports.",
                     fg="yellow",
-                )
+                ),
+                err=as_json,
             )
+    if as_json:
+        click.echo(json.dumps([row_payload(row, show_paths) for row in rows], indent=2))
+        return
     print_rows(rows, show_paths, note)
 
 
-def run(subtitle: str, project: Path | None = None) -> None:
+def run(subtitle: str, project: Path | None = None, show_paths: bool = False) -> None:
     if sys.stdin.isatty() and sys.stdout.isatty():
-        interactive_tui(subtitle, project=project)
+        interactive_tui(subtitle, project=project, show_paths=show_paths)
     else:
         print_banner(subtitle)
-        list_plain(project=project)
+        list_plain(show_paths=show_paths, project=project)
 
 
 def kill_port_flow(port: int, assume_yes: bool) -> int:
@@ -1338,6 +1374,13 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
     is_flag=True,
     help="Keep only processes whose executable or working directory is in this project.",
 )
+@click.option("--paths", is_flag=True, help="Include each process's executable path.")
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Print the listing as JSON, always taking the non-interactive path.",
+)
 @click.option(
     "--kill", "-k",
     type=click.IntRange(1, 65535),
@@ -1345,16 +1388,19 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
 )
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
-def main(ctx, list_, kill, yes, filter_cwd):
+def main(ctx, list_, kill, yes, filter_cwd, paths, as_json):
     """Discover and kill dev server ports"""
     project = project_root() if filter_cwd else None
-    if list_:
-        print_banner("Listening TCP ports")
-        list_plain(project=project)
+    if as_json and kill is not None:
+        raise click.UsageError("--json describes the listing; -k reports through its exit code")
+    if list_ or as_json:
+        if not as_json:
+            print_banner("Listening TCP ports")
+        list_plain(show_paths=paths, project=project, as_json=as_json)
         ctx.exit()
     if kill is not None:
         ctx.exit(kill_port_flow(kill, yes))
-    run("Discover and kill dev server ports", project=project)
+    run("Discover and kill dev server ports", project=project, show_paths=paths)
 
 
 if __name__ == "__main__":

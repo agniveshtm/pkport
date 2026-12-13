@@ -9,6 +9,10 @@ and `pkport.exe`.
 
 ### Added
 
+- `--json` prints the listing as an array of row objects for scripting, so consumers no longer
+  parse column positions. `--paths` adds each process's executable path, and also works with the
+  plain table. Unreadable values stay `null` (and sets stay empty lists) rather than becoming
+  `?`. `--json` always takes the non-interactive path and suppresses the banner.
 - `/` in the picker narrows the list as you type, in a bordered `filter` box drawn above the
   rows so there is no doubt whether the search is active. The query matches ports, process
   names, users and container names — not the rendered line, whose PID and CPU digits would
