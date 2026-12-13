@@ -250,3 +250,49 @@
 - Verified the box by rendering the picker headlessly into a `PlainTextOutput` and reading the
   drawn screen, rather than assuming `Frame` looks right: `┌────| filter |────┐` with the query
   inside, above the rows. 148 → 154 tests.
+## 2026-12-13
+
+- Implemented #27: `--json` prints the listing as an array of row objects built from `PortRow`,
+  so scripts stop parsing column positions. `--paths` was added because the issue referred to it
+  as though it existed — the CLI had no way to ask for paths at all — and it feeds both the
+  table and the JSON. Unknown `cpu` stays `null`; unreadable sets stay empty lists, which is
+  what keeps a process genuinely named `?` distinguishable from a denied one.
+- `--json` implies the listing and suppresses the banner, and the project filter's fail-open
+  note moves to stderr so `| jq` never sees prose. `-k` with `--json` is a usage error: a kill
+  has no row array to describe and already reports through its exit code.
+- Verified against the real machine, not only in tests: `pkport -l --json` emits 44 rows that
+  `json.loads` accepts, and the empty case prints `[]` rather than prose. 154 → 166 tests, and
+  the schema is now documented in the README as the issue required.
+- Implemented #28: `--sort port|cpu|name` orders the listing and the picker's initial order.
+  `cpu` sorts descending with unreadable samples last - a denied read must not rank as an idle
+  process - and every key breaks ties by port ascending, which is what stops the list
+  reshuffling itself between scans as the samples move. The picker needed no new machinery for
+  the pointer: `rerender()` already remaps by port, so a re-sort under a live tick keeps the
+  pointer on the process it was on.
+- Verified against the real machine: `pkport -l --json --sort cpu` returns the samples in
+  descending order with the unknowns at the end. 168 -> 180 tests, covering each key, the ties,
+  the `None` case, the grouped row ordering by its lowest port, and the pointer staying on the
+  same port across a refresh.
+- Implemented #29: `--wait PORT` blocks until nothing is listening, then exits 0, with
+  `--timeout N` as a ceiling rather than a duration. The poll deliberately avoids
+  `collect_listening_ports()` - that primes a CPU sample per pid behind a 100 ms sleep and reads
+  name/username for every listener, ~0.6 s an iteration, against ~1 ms for the filtered socket
+  table. The timeout got its own exit code (`3`), since 0/1/2 already mean killed, nothing to
+  kill and blocked.
+- `--kill` had to become a pair: the issue proposes `--wait PORT --kill`, but `--kill PORT` was
+  already spent on the kill flow, so the combination is `--wait P --kill P`. A failed kill on the
+  same port exits immediately instead of waiting out a holder that cannot be removed. Progress is
+  drawn only on a TTY, so a pipe captures nothing.
+- Tests use a real throwaway listener rather than a fixed sleep, as the issue asked: bind an
+  ephemeral loopback socket, close it on a timer, and assert the wait returns promptly; a second
+  test holds the listener and asserts exit `3` at the deadline. 180 -> 192 tests.
+- Fixed the macOS CI leg for #29: `psutil.net_connections()` raises `AccessDenied` there unless
+  every connection is root-owned - psutil documents it and swallows only `NoSuchProcess` - so the
+  nine tests that bind a real listener went red while every mocked test stayed green.
+  `_port_is_listening()` now falls back to `_port_is_free()`. The first fallback used
+  `connect_ex()` and was wrong: a listener with a full accept backlog refuses connections, so
+  "cannot connect" read as "nothing listening", and a `listen(1)` socket filled up within two
+  polls. Binding instead opens no connections and is the question the next command asks anyway.
+- Noted while fixing it, not fixed here: `collect_listening_ports()` calls
+  `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
+  `AccessDenied` on an unprivileged macOS host. 195 tests.

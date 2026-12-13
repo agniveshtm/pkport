@@ -1,4 +1,6 @@
+import json
 import shutil
+import socket
 # bandit flags any subprocess import; the one call below has a fixed argv and no shell
 import subprocess  # nosec B404
 import sys
@@ -79,6 +81,27 @@ def _matches_query(row: Row, query: str) -> bool:
     fields.extend(row.users)
     fields.extend(row.containers)
     return any(needle in field.lower() for field in fields)
+
+
+def row_payload(row: PortRow, show_paths: bool = False) -> dict:
+    """The machine-readable form of a row.
+
+    Built from the model, never from the table: column order, widths and the ⚠ marker are
+    presentation and must not leak into JSON. A set renders as a sorted list and stays empty
+    rather than null when nothing could be read, so a process genuinely named `?` is still
+    distinguishable from one whose name was denied. Only `cpu` is nullable, because "could not
+    read it" and "read it as 0.0" are different facts.
+    """
+    payload = {
+        "port": row.port,
+        "pids": sorted(row.pids),
+        "names": sorted(row.names),
+        "users": sorted(row.users),
+        "cpu": row.cpu,
+    }
+    if show_paths:
+        payload["paths"] = sorted(row.paths)
+    return payload
 
 
 def _search_box_tokens(state: dict) -> StyleAndTextTuples:
@@ -162,6 +185,13 @@ MAX_REFRESH_FAILURES = 3
 EXIT_OK = 0  # at least one process was terminated
 EXIT_NOTHING = 1  # nothing to kill: not listening, no PID, or already gone
 EXIT_BLOCKED = 2  # found, but not killed: protected, denied, declined, or no terminal
+EXIT_TIMEOUT = 3  # --wait gave up: the port was still listening at the deadline
+
+# How often --wait re-reads the socket table. Cheap enough to poll tightly because it never
+# samples CPU or reads process attributes; see _port_is_listening().
+WAIT_POLL_INTERVAL = 0.2
+
+_SPINNER = "|/-\\"
 
 
 class CustomPortRequest:
@@ -247,6 +277,39 @@ def prompt_custom_port() -> int | None:
 
 
 _T = TypeVar("_T")
+_RowT = TypeVar("_RowT", bound=Row)
+
+# The orders the listing and the picker can start in.
+SORT_KEYS = ("port", "cpu", "name")
+
+
+def sort_rows(rows: Sequence[_RowT], key: str = "port") -> list[_RowT]:
+    """Order rows for display.
+
+    `cpu` is descending, and an unreadable sample sorts last rather than as zero — otherwise a
+    denied read would rank as an idle process. Every key breaks ties by port ascending, which
+    is what stops the list reordering itself between scans as the samples move.
+    """
+
+    def port_key(row: _RowT) -> int:
+        return min(row_ports(row))
+
+    if key == "cpu":
+
+        def cpu_key(row: _RowT) -> tuple[int, float, int]:
+            if row.cpu is None:
+                return (1, 0.0, port_key(row))
+            return (0, -row.cpu, port_key(row))
+
+        return sorted(rows, key=cpu_key)
+
+    if key == "name":
+        return sorted(
+            rows,
+            key=lambda row: (", ".join(sorted(row.names)).lower(), port_key(row)),
+        )
+
+    return sorted(rows, key=port_key)
 
 
 def _safe_attr(read: Callable[[], _T]) -> _T | None:
@@ -766,9 +829,12 @@ def select_row(
     rescan: Callable[[bool], list[PortRow]] | None = None,
     refresh_cpu: Callable[[], dict[int, float]] | None = None,
     project: Path | None = None,
+    show_paths: bool = False,
+    sort: str = "port",
 ) -> list[Row] | CustomPortRequest | None:
     state: dict = {
-        "show_paths": False,
+        "show_paths": show_paths,
+        "sort": sort,
         "grouped": False,
         "filter_cwd": False,
         "filter_fell_back": False,
@@ -805,7 +871,8 @@ def select_row(
                 state["query_missed"] = bool(rows)
         visible: list[Row] = []
         visible.extend(group_by_process(rows) if state["grouped"] else rows)
-        return visible
+        # sorted last, after grouping, so a grouped row orders by its own ports and cpu
+        return sort_rows(visible, state["sort"])
 
     def is_marked(row: Row) -> bool:
         if not row.pids:
@@ -1196,11 +1263,16 @@ def print_rows(rows: list[PortRow], show_paths: bool = False, note: str = "") ->
         click.echo(format_row(row, show_paths))
 
 
-def interactive_tui(subtitle: str, project: Path | None = None) -> None:
+def interactive_tui(
+    subtitle: str,
+    project: Path | None = None,
+    show_paths: bool = False,
+    sort: str = "port",
+) -> None:
     print_banner(subtitle)
     cache = ProcCache()
     while True:
-        rows = scan_ports(cache=cache)
+        rows = scan_ports(collect_paths=show_paths, cache=cache)
         if not rows:
             click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
             return
@@ -1223,6 +1295,8 @@ def interactive_tui(subtitle: str, project: Path | None = None) -> None:
             # CPU-only: skips the per-process name/owner reads a full scan repeats
             refresh_cpu=lambda: _sample_cpu(cache),
             project=project,
+            show_paths=show_paths,
+            sort=sort,
         )
         if picked is None:
             print_cancelled()
@@ -1272,10 +1346,18 @@ def interactive_tui(subtitle: str, project: Path | None = None) -> None:
             click.echo(click.style(result.message, fg=result.color))
 
 
-def list_plain(show_paths: bool = False, project: Path | None = None) -> None:
+def list_plain(
+    show_paths: bool = False,
+    project: Path | None = None,
+    as_json: bool = False,
+    sort: str = "port",
+) -> None:
     rows = scan_ports(collect_paths=show_paths)
     if not rows:
-        click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
+        if as_json:
+            click.echo("[]")
+        else:
+            click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
         return
     note = ""
     if project is not None:
@@ -1284,22 +1366,112 @@ def list_plain(show_paths: bool = False, project: Path | None = None) -> None:
             rows = matching
             note = "[project]"
         else:
-            # fail open, and say so rather than print a table that silently ignored the flag
+            # fail open, and say so rather than print a table that silently ignored the flag;
+            # in JSON mode it goes to stderr so stdout stays parseable
             click.echo(
                 click.style(
                     "No listening process belongs to this project; showing all ports.",
                     fg="yellow",
-                )
+                ),
+                err=as_json,
             )
+    rows = sort_rows(rows, sort)
+    if as_json:
+        click.echo(json.dumps([row_payload(row, show_paths) for row in rows], indent=2))
+        return
     print_rows(rows, show_paths, note)
 
 
-def run(subtitle: str, project: Path | None = None) -> None:
+def run(
+    subtitle: str,
+    project: Path | None = None,
+    show_paths: bool = False,
+    sort: str = "port",
+) -> None:
     if sys.stdin.isatty() and sys.stdout.isatty():
-        interactive_tui(subtitle, project=project)
+        interactive_tui(subtitle, project=project, show_paths=show_paths, sort=sort)
     else:
         print_banner(subtitle)
-        list_plain(project=project)
+        list_plain(show_paths=show_paths, project=project, sort=sort)
+
+
+def _port_is_free(port: int) -> bool:
+    """Whether `port` can be bound on loopback right now.
+
+    The fallback for platforms that refuse the socket table to an unprivileged process. Asking
+    "can I bind it" rather than "can I connect to it" creates no connections, so repeated polls
+    cannot fill a listener's accept backlog and turn a busy port into a refused one. It answers
+    for a listener on `0.0.0.0` or `127.0.0.1`; a server bound to a single non-loopback address
+    would read as free, which is the price of asking without privileges.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def _port_is_listening(port: int) -> bool:
+    """Whether anything is listening on `port` right now.
+
+    Deliberately not collect_listening_ports(): that primes a CPU sample per pid with a ~100ms
+    sleep and reads name/username for every listener, so a wait loop built on it pays ~0.6s an
+    iteration for an answer the socket table gives in about a millisecond.
+    """
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and getattr(conn.laddr, "port", None) == port:
+                return True
+        return False
+    except psutil.AccessDenied:
+        # macOS refuses the table unless every connection is root-owned - psutil says so
+        # outright and does not swallow it - so ask the port itself instead of failing the wait.
+        return not _port_is_free(port)
+
+
+def _clear_progress() -> None:
+    click.echo("\r" + " " * 64 + "\r", nl=False)
+
+
+def wait_for_port(port: int, timeout: float | None = None, kill: bool = False) -> int:
+    """Block until `port` stops listening, then report through the exit code.
+
+    The wait is observational: nothing is bound, reserved or held, and the only thing blocked
+    is this process. Progress is drawn only on a terminal, so a pipe captures silence.
+    """
+    if kill and _port_is_listening(port):
+        row = resolve_port(scan_ports(), port)
+        if row is not None:
+            result = kill_row(row)
+            click.echo(click.style(result.message, fg=result.color))
+            if result.exit_code == EXIT_BLOCKED:
+                # protected or permission-denied: waiting cannot free it, so say so now
+                # rather than sit until the deadline
+                return EXIT_BLOCKED
+
+    interactive = sys.stdout.isatty()
+    started = monotonic()
+    deadline = None if timeout is None else started + timeout
+    frame = 0
+    while _port_is_listening(port):
+        if deadline is not None and monotonic() >= deadline:
+            if interactive:
+                _clear_progress()
+            return EXIT_TIMEOUT
+        if interactive:
+            spin = _SPINNER[frame % len(_SPINNER)]
+            click.echo(
+                f"\r{spin} waiting for port {port} to free ({monotonic() - started:.0f}s)",
+                nl=False,
+            )
+            frame += 1
+        sleep(WAIT_POLL_INTERVAL)
+    if interactive:
+        _clear_progress()
+    return EXIT_OK
 
 
 def kill_port_flow(port: int, assume_yes: bool) -> int:
@@ -1338,6 +1510,33 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
     is_flag=True,
     help="Keep only processes whose executable or working directory is in this project.",
 )
+@click.option("--paths", is_flag=True, help="Include each process's executable path.")
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Print the listing as JSON, always taking the non-interactive path.",
+)
+@click.option(
+    "--sort",
+    "sort_key",
+    type=click.Choice(SORT_KEYS, case_sensitive=False),
+    default="port",
+    show_default=True,
+    help="Order the listing, and the picker's initial order.",
+)
+@click.option(
+    "--wait",
+    "wait_port",
+    type=click.IntRange(1, 65535),
+    help="Block until nothing is listening on PORT, then exit 0.",
+)
+@click.option(
+    "--timeout",
+    "wait_timeout",
+    type=click.FloatRange(min=0),
+    help="Give up waiting after N seconds (with --wait); exits 3.",
+)
 @click.option(
     "--kill", "-k",
     type=click.IntRange(1, 65535),
@@ -1345,16 +1544,33 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
 )
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
-def main(ctx, list_, kill, yes, filter_cwd):
+def main(
+    ctx, list_, kill, yes, filter_cwd, paths, as_json, sort_key, wait_port, wait_timeout
+):
     """Discover and kill dev server ports"""
     project = project_root() if filter_cwd else None
-    if list_:
-        print_banner("Listening TCP ports")
-        list_plain(project=project)
+    if wait_timeout is not None and wait_port is None:
+        raise click.UsageError("--timeout only applies to --wait")
+    if wait_port is not None:
+        if list_ or as_json:
+            raise click.UsageError("--wait does not combine with the listing")
+        # the issue's "kill then wait". --kill already takes a PORT here, so the combination is
+        # `--wait P --kill P` rather than a boolean modifier; any other pair kills then waits.
+        if kill is not None:
+            code = kill_port_flow(kill, yes)
+            if kill == wait_port and code != EXIT_OK:
+                ctx.exit(code)  # could not free it, so waiting would only time out
+        ctx.exit(wait_for_port(wait_port, wait_timeout))
+    if as_json and kill is not None:
+        raise click.UsageError("--json describes the listing; -k reports through its exit code")
+    if list_ or as_json:
+        if not as_json:
+            print_banner("Listening TCP ports")
+        list_plain(show_paths=paths, project=project, as_json=as_json, sort=sort_key)
         ctx.exit()
     if kill is not None:
         ctx.exit(kill_port_flow(kill, yes))
-    run("Discover and kill dev server ports", project=project)
+    run("Discover and kill dev server ports", project=project, show_paths=paths, sort=sort_key)
 
 
 if __name__ == "__main__":

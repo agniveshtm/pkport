@@ -399,3 +399,113 @@ the choice list. Three things are worth knowing:
 - Border and title colours come from the `frame`, `frame.border` and `frame.label` classes in
   `ui.STYLE`, with `searchbox`, `searchbox-active`, `searchbox-idle` and `searchbox-miss` for
   the contents. A bordered box is what makes the mode legible; colour alone was not enough.
+
+## 2026-12-13 — JSON is built from the row model, and a set is never null
+
+`--json` exists because the only machine-readable output was a fixed-width table, so scripts
+parsed column positions — and those move whenever a column is added, as the `USER`/`CPU` work
+demonstrated. The payload is generated from `PortRow`, never by parsing `format_row()`: column
+order, padding and the `⚠` marker are presentation, and any of them leaking into the schema
+would couple a consumer to a layout decision.
+
+Three shape choices worth recording, two of which differ from the issue's wording:
+
+- **A set renders as a sorted list and stays empty when nothing was read — it is not null.**
+  The issue said unreadable values stay `null`. For `cpu` that is exactly right and that is what
+  happens. For `pids`/`names`/`users`/`paths` the underlying value is a set, and an empty list
+  already carries the distinction the issue was after: a process genuinely named `?` renders as
+  `["?"]` while a denied name renders as `[]`. Null would make "we read nothing" and "there is
+  nothing to read" the same value, which is the ambiguity the change exists to remove.
+- **`cpu` is the only nullable field.** A denied read and a genuine `0.0` are different facts,
+  and the old table collapsed both into `?` and `0.0%`.
+- **`--json` implies the listing and suppresses the banner.** A logo above the array is not
+  JSON. Any warning that would otherwise sit on stdout — the project filter's fail-open note —
+  goes to stderr instead, so `| jq` never sees prose.
+
+`-k` with `--json` is a usage error rather than a silent mix of formats. A kill has no row
+array to describe; it reports through its exit code, which 0.5.0 already made meaningful.
+Emitting a second object shape for it would have been a schema nobody asked to review.
+
+`--paths` was added rather than assumed: the issue referred to it as an existing flag, but the
+CLI had no way to request paths at all — the `p` key was TUI-only. It now feeds both renderers,
+and seeds the picker's PATH column so a scripted `pkport --paths` is not a silent no-op.
+
+## 2026-12-13 — Sorting is a view concern, and cpu puts the unknowns last
+
+Rows were always port-ordered because that is how the scan builds them, and the other question a
+developer asks — which of these is eating the machine — had no answer short of reading the CPU
+column by eye.
+
+Sorting happens in `view()` and `list_plain()` through one `sort_rows()`, not in the scan. That
+matters twice over. The picker's rescan returns port-ordered rows every couple of seconds, so a
+sort applied at scan time would be undone by the next tick; applied at view time it survives. And
+the sort runs *after* `group_by_process()`, so a grouped row orders by its own lowest port
+instead of the groups being re-sorted by port behind your back.
+
+`cpu` sorts descending with `None` last. The tempting key — `-(row.cpu or 0.0)` — ranks a denied
+read as an idle process, which is exactly the ambiguity the `?` marker exists to prevent. Only
+`cpu` has a non-default direction; `port` and `name` ascend.
+
+Every key breaks ties by port ascending. Without it, two processes sitting at the same CPU would
+swap places each time the samples were re-read, and the list would look like it was jittering on
+its own.
+
+The picker needed no new machinery for the pointer note in the issue. `rerender()` already
+remaps the pointed row by port through `_selectable_index(choices, keep)` — the same rule the
+refresh work needed — so re-sorting under a live tick keeps the pointer on the process it was on.
+A test changes the order between scans and asserts the pick still lands on 8080.
+
+`name` was written as "possibly" in the issue and is included: it is cheap, and scrolling a long
+list by process is a real use. Ties fall back to port, as everywhere else.
+
+## 2026-12-13 — `--wait` polls the socket table, and `--kill` had to become a pair
+
+Waiting is the inverse of killing, for the script shape that frees a port before starting
+something. `--wait PORT` returns the moment the port stops listening, and `--timeout N` is a
+ceiling rather than a duration: it spends N seconds only if the port never frees.
+
+**The poll must not reuse the scan.** `collect_listening_ports()` primes a CPU sample per pid
+behind a 100 ms sleep and reads `name`/`username` for every listener, which the issue measured at
+~0.6 s an iteration. A wait loop built on it would spend most of its life doing work whose answer
+it discards. `_port_is_listening()` reads `psutil.net_connections(kind="tcp")` and filters for
+the port — about a millisecond — so the loop can poll every 200 ms and still cost nothing.
+
+**The timeout needed its own exit code.** `0`/`1`/`2` already mean killed / nothing to kill /
+blocked, and a timeout is none of those; it is now `3`. That is the whole reason the issue
+cross-references the exit-code work: a script has to be able to tell "it freed" from "I gave up"
+without parsing prose, and `&&` chains only on `0`.
+
+**`--kill` could not be a boolean.** The issue proposes `--wait PORT --kill`, but this CLI already
+spends `--kill PORT` on the kill flow, so a flag of the same name is impossible. The combination
+is spelled `--wait P --kill P` instead: give it the same port to free it first, then wait. Any
+other pair (`--wait A --kill B`) kills B and then waits on A, and when the two ports are the same
+a failed kill exits immediately rather than sitting until the deadline — waiting cannot fix a
+holder that is protected or permission-denied.
+
+**The wait is observational, and the docs say so.** Nothing is bound, reserved or held, so
+anything can take the port between `--wait` returning and the next command binding it. The
+guarantee is only "the port was observably clear at exit". That is still worth having: it is what
+`-k && runserver` cannot promise, because killing a process does not free its socket instantly.
+
+Progress is drawn only when stdout is a TTY, so `pkport --wait 3000 && npm start` puts nothing in
+the pipe. `--timeout` without `--wait`, and `--wait` with the listing, are usage errors rather
+than silent no-ops, matching the `--json` + `-k` precedent.
+
+**macOS refuses the socket table to non-root, and the fallback must not open connections.**
+psutil's own `net_connections` says it: "on macOS this will fail with AccessDenied unless the
+process is owned by root", and it catches only `NoSuchProcess`, so one root-owned connection
+takes the whole call down. That surfaced as nine red tests on the `macos-latest` CI leg — the
+only tests that call `net_connections` for real, since every other test mocks it. So
+`_port_is_listening()` catches `AccessDenied` and asks the port directly through
+`_port_is_free()`.
+
+The first attempt at that fallback used `connect_ex()` and was wrong: a listener with a full
+accept backlog refuses or stalls new connections, so "cannot connect" started meaning "nothing
+is listening", and a `listen(1)` socket filled its backlog within two polls of a 200 ms loop.
+The fallback now tries `bind()`, which opens no connections and answers the question the next
+command is about to ask anyway. Its limit: a server bound to a single non-loopback address reads
+as free, because the probe binds loopback.
+
+This also implies a latent bug outside `--wait`: `collect_listening_ports()` calls
+`psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
+`AccessDenied` on an unprivileged macOS host. No CI job exercises that path for real.

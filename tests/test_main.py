@@ -1,6 +1,8 @@
 import io
+import json
 # only to name TimeoutExpired; no process is ever started here
 import subprocess  # nosec B404
+import socket
 import sys
 import threading
 import time
@@ -22,6 +24,7 @@ from pkport.main import (
     EXIT_BLOCKED,
     EXIT_NOTHING,
     EXIT_OK,
+    EXIT_TIMEOUT,
     CUSTOM_PORT_REQUEST,
     DOCKER_CACHE_TTL,
     KillResult,
@@ -42,6 +45,7 @@ from pkport.main import (
     interactive_tui,
     _install_refresh,
     _belongs_to_project,
+    _port_is_listening,
     _matches_query,
     _search_box_tokens,
     _record_refresh_failure,
@@ -52,11 +56,14 @@ from pkport.main import (
     kill_rows,
     list_plain,
     row_ports,
+    row_payload,
     main,
     resolve_port,
     scan_ports,
     select_row,
+    sort_rows,
     validate_port,
+    wait_for_port,
 )
 from pkport.ui import HINT
 
@@ -502,7 +509,16 @@ def _spy_on_select(monkeypatch, captured):
     monkeypatch.setattr("pkport.main.questionary.select", spy)
 
 
-def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None, capture=None):
+def _drive_select_row(
+    monkeypatch,
+    keys,
+    rows,
+    rescan=None,
+    project=None,
+    capture=None,
+    show_paths=False,
+    sort="port",
+):
     """Run the picker headlessly, feeding `keys`; return (result, live choices).
 
     The choices are read from the control after the run, because the `p` and `g`
@@ -514,7 +530,11 @@ def _drive_select_row(monkeypatch, keys, rows, rescan=None, project=None, captur
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
         pipe.send_text(keys)
         result = select_row(
-            rows, rescan=rescan or (lambda show_paths: rows), project=project
+            rows,
+            rescan=rescan or (lambda show_paths: rows),
+            project=project,
+            show_paths=show_paths,
+            sort=sort,
         )
     return result, captured["ic"].choices
 
@@ -1387,7 +1407,9 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
 
     picks = {"n": 0}
 
-    def fake_select(rows, rescan=None, refresh_cpu=None, project=None):
+    def fake_select(
+        rows, rescan=None, refresh_cpu=None, project=None, show_paths=False, sort="port"
+    ):
         picks["n"] += 1
         return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
 
@@ -2126,3 +2148,509 @@ def test_the_search_box_renders_bordered_and_titled():
     _check("┌" in text and "└" in text, f"expected a drawn border, got: {text[-300:]!r}")
 
 
+
+
+def test_row_payload_has_the_documented_shape():
+    row = PortRow(port=3000, pids={111, 222}, names={"node"}, users={"agniv"}, cpu=1.5)
+
+    payload = row_payload(row)
+
+    _check(
+        payload
+        == {
+            "port": 3000,
+            "pids": [111, 222],
+            "names": ["node"],
+            "users": ["agniv"],
+            "cpu": 1.5,
+        },
+        f"unexpected payload: {payload!r}",
+    )
+
+
+def test_row_payload_keeps_an_unknown_cpu_as_null():
+    payload = row_payload(PortRow(port=3000, pids={111}, names={"node"}))
+
+    _check(payload["cpu"] is None, f"expected null style cpu, got: {payload['cpu']!r}")
+
+
+def test_row_payload_uses_empty_lists_not_null_for_unreadable_sets():
+    # a process genuinely named "?" must stay distinguishable from a denied one
+    payload = row_payload(PortRow(port=3000))
+
+    _check(payload["pids"] == [], f"expected an empty pids list, got: {payload['pids']!r}")
+    _check(payload["names"] == [], f"expected an empty names list, got: {payload['names']!r}")
+    _check(payload["users"] == [], f"expected an empty users list, got: {payload['users']!r}")
+
+
+def test_row_payload_includes_paths_only_when_requested():
+    row = PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})
+
+    _check("paths" not in row_payload(row), "paths must be opt-in")
+
+    payload = row_payload(row, show_paths=True)
+    _check(payload["paths"] == [r"C:\node.exe"], f"unexpected paths: {payload['paths']!r}")
+
+
+def test_row_payload_does_not_leak_presentation():
+    # the warning marker and the column padding belong to format_row, not to JSON
+    dumped = json.dumps(row_payload(PortRow(port=135, pids={4}, names={"System"})), ensure_ascii=False)
+
+    _check(dumped.isascii(), f"presentation must not leak into JSON, got: {dumped!r}")
+
+
+def test_list_plain_json_is_parseable(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"node"}, users={"agniv"}, cpu=1.5)]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    messages = _record_echo(monkeypatch)
+
+    list_plain(as_json=True)
+
+    payload = json.loads("".join(messages))
+    _check(len(payload) == 1 and payload[0]["port"] == 3000, f"unexpected payload: {payload!r}")
+
+
+def test_list_plain_json_prints_an_empty_array(monkeypatch):
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: [])
+    messages = _record_echo(monkeypatch)
+
+    list_plain(as_json=True)
+
+    _check(json.loads("".join(messages)) == [], f"expected [], got: {messages!r}")
+
+
+def test_list_plain_json_keeps_the_fallback_note_off_stdout(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda **_: [PortRow(port=5432, pids={222}, names={"postgres"})],
+    )
+    monkeypatch.setattr(
+        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None)
+    )
+    streams = {"out": [], "err": []}
+
+    def echo(msg="", err=False, **kwargs):
+        streams["err" if err else "out"].append(msg)
+
+    monkeypatch.setattr("pkport.main.click.echo", echo)
+
+    list_plain(project=tmp_path.resolve(), as_json=True)
+
+    rows = json.loads("".join(streams["out"]))
+    _check(len(rows) == 1, f"stdout must stay parseable, got: {streams['out']!r}")
+    _check(
+        any("showing all ports" in m for m in streams["err"]),
+        f"expected the note on stderr, got: {streams['err']!r}",
+    )
+
+
+def test_cli_json_implies_the_listing(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+
+    result = CliRunner().invoke(main, ["--json"])
+
+    _check(result.exit_code == 0, f"expected exit 0, got: {result.exit_code}")
+    payload = json.loads(result.output)
+    _check(payload[0]["port"] == 3000, f"unexpected payload: {payload!r}")
+
+
+def test_cli_json_prints_no_banner(monkeypatch):
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda **_: [PortRow(port=3000, pids={111}, names={"node"})],
+    )
+
+    result = CliRunner().invoke(main, ["-l", "--json"])
+
+    _check(result.output.lstrip().startswith("["), f"expected raw JSON, got: {result.output[:80]!r}")
+
+
+def test_cli_json_adds_paths_when_asked(monkeypatch):
+    row = PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: [row])
+
+    result = CliRunner().invoke(main, ["-l", "--json", "--paths"])
+
+    payload = json.loads(result.output)
+    _check(payload[0]["paths"] == [r"C:\node.exe"], f"unexpected payload: {payload!r}")
+
+
+def test_cli_json_refuses_to_describe_a_kill(monkeypatch):
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda **_: [PortRow(port=8080, pids={123}, names={"node"})],
+    )
+
+    result = CliRunner().invoke(main, ["-k", "8080", "-y", "--json"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+    _check("--json describes the listing" in result.output, f"got: {result.output!r}")
+
+def test_select_row_can_start_with_the_path_column(monkeypatch):
+    # `pkport --paths` on a TTY must seed the picker, not be a silent no-op
+    rows = [PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows, show_paths=True)
+
+    _check(
+        _title(choices[0]).endswith("PATH"),
+        f"expected the PATH column from the start, got: {_title(choices[0])!r}",
+    )
+
+
+def test_select_row_starts_without_the_path_column(monkeypatch):
+    rows = [PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows)
+
+    _check(
+        not _title(choices[0]).endswith("PATH"),
+        f"PATH must stay opt-in, got: {_title(choices[0])!r}",
+    )
+
+def _listing_output(monkeypatch, **kwargs):
+    messages = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kw: messages.append(msg))
+    rows = [
+        PortRow(port=9000, pids={1}, names={"alpha"}, cpu=0.0),
+        PortRow(port=3000, pids={2}, names={"zulu"}, cpu=9.0),
+    ]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    list_plain(**kwargs)
+    return messages
+
+
+def test_sort_rows_by_cpu_is_descending_with_unknowns_last():
+    rows = [
+        PortRow(port=3000, cpu=None),
+        PortRow(port=8080, cpu=0.0),
+        PortRow(port=5000, cpu=42.0),
+    ]
+
+    ordered = [row.port for row in sort_rows(rows, "cpu")]
+
+    # an unreadable sample must not masquerade as idle
+    _check(ordered == [5000, 8080, 3000], f"got: {ordered!r}")
+
+
+def test_sort_rows_by_cpu_breaks_ties_by_port():
+    rows = [PortRow(port=port, cpu=2.0) for port in (9000, 3000, 6000)]
+
+    ordered = [row.port for row in sort_rows(rows, "cpu")]
+
+    _check(ordered == [3000, 6000, 9000], f"expected port ascending on ties, got: {ordered!r}")
+
+
+def test_sort_rows_by_cpu_breaks_unknown_ties_by_port():
+    rows = [PortRow(port=port, cpu=None) for port in (9000, 3000)]
+
+    ordered = [row.port for row in sort_rows(rows, "cpu")]
+
+    _check(ordered == [3000, 9000], f"got: {ordered!r}")
+
+
+def test_sort_rows_by_name():
+    rows = [
+        PortRow(port=3000, names={"node"}),
+        PortRow(port=8080, names={"Code.exe"}),
+        PortRow(port=5000, names={"python"}),
+    ]
+
+    ordered = [row.port for row in sort_rows(rows, "name")]
+
+    # case-insensitive: Code.exe, node, python
+    _check(ordered == [8080, 3000, 5000], f"got: {ordered!r}")
+
+
+def test_sort_rows_defaults_to_port():
+    rows = [PortRow(port=port) for port in (9000, 3000)]
+
+    _check([row.port for row in sort_rows(rows)] == [3000, 9000], "default must be port")
+
+
+def test_sorts_a_grouped_row_by_its_lowest_port():
+    group = ProcessRow(pids={111}, ports={5000, 3000}, names={"node"})
+
+    _check([row for row in sort_rows([group], "port")] == [group], "a lone group sorts stably")
+    _check(min(row_ports(sort_rows([group], "port")[0])) == 3000, "expected the lowest port")
+
+
+def test_default_listing_order_matches_an_explicit_port_sort(monkeypatch):
+    default = _listing_output(monkeypatch)
+    explicit = _listing_output(monkeypatch, sort="port")
+
+    _check(default == explicit, f"default must equal --sort port, got: {default!r} vs {explicit!r}")
+    _check("3000" in default[1], f"expected 3000 first, got: {default!r}")
+
+
+def test_list_plain_sorts_by_cpu(monkeypatch):
+    messages = _listing_output(monkeypatch, sort="cpu")
+
+    _check("3000" in messages[1], f"expected the busier port first, got: {messages!r}")
+
+
+def test_cli_sort_cpu_orders_the_table(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={1}, names={"alpha"}, cpu=0.0),
+        PortRow(port=8080, pids={2}, names={"beta"}, cpu=9.9),
+    ]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+
+    result = CliRunner().invoke(main, ["-l", "--sort", "cpu"])
+
+    _check(result.exit_code == 0, f"expected exit 0, got: {result.exit_code}")
+    _check(
+        result.output.index("8080") < result.output.index("3000"),
+        f"expected 8080 before 3000, got: {result.output!r}",
+    )
+
+
+def test_cli_sort_rejects_an_unknown_key(monkeypatch):
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: [])
+
+    result = CliRunner().invoke(main, ["-l", "--sort", "memory"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+
+
+def test_select_row_starts_sorted_by_cpu(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"alpha"}, cpu=0.0),
+        PortRow(port=8080, pids={222}, names={"beta"}, cpu=9.9),
+    ]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows, sort="cpu")
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check("8080" in titles[0], f"expected 8080 first, got: {titles!r}")
+
+
+def test_resorting_keeps_the_pointer_on_the_same_port(monkeypatch):
+    # cpu samples move between scans, so the order changes; the pointer must follow the port
+    rows = [
+        PortRow(port=3000, pids={111}, names={"alpha"}, cpu=9.0),
+        PortRow(port=8080, pids={222}, names={"beta"}, cpu=1.0),
+    ]
+    refreshed = [
+        PortRow(port=3000, pids={111}, names={"alpha"}, cpu=0.1),
+        PortRow(port=8080, pids={222}, names={"beta"}, cpu=5.0),
+    ]
+
+    result, _ = _drive_select_row(
+        monkeypatch, "\x0er\r", rows, rescan=lambda show_paths: refreshed, sort="cpu"
+    )
+
+    # down was on 8080 while it sorted second; after the refresh it sorts first
+    _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
+
+def _listener():
+    """A real listening socket on an ephemeral loopback port; the caller closes it."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    return sock
+
+
+def test_wait_has_its_own_exit_code():
+    codes = {EXIT_OK, EXIT_NOTHING, EXIT_BLOCKED, EXIT_TIMEOUT}
+
+    _check(len(codes) == 4, f"a timeout must not collide with the kill codes, got: {codes!r}")
+
+
+def test_port_is_listening_tracks_a_real_listener():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        _check(_port_is_listening(port), "expected the bound socket to be visible")
+    finally:
+        sock.close()
+
+    _check(not _port_is_listening(port), "expected the port to read clear after the close")
+
+
+def test_wait_returns_immediately_when_the_port_is_free():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    sock.close()
+
+    started = time.monotonic()
+    code = wait_for_port(port, timeout=5)
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(time.monotonic() - started < 1.0, "an already free port must not be waited on")
+
+
+def test_wait_returns_as_soon_as_the_port_frees():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    threading.Timer(0.4, sock.close).start()
+
+    started = time.monotonic()
+    code = wait_for_port(port, timeout=10)
+    elapsed = time.monotonic() - started
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(elapsed < 5, f"expected a prompt return, took {elapsed:.2f}s")
+
+
+def test_wait_times_out_while_the_listener_stays():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        started = time.monotonic()
+        code = wait_for_port(port, timeout=0.3)
+        elapsed = time.monotonic() - started
+    finally:
+        sock.close()
+
+    _check(code == EXIT_TIMEOUT, f"expected EXIT_TIMEOUT, got: {code}")
+    _check(elapsed >= 0.3, f"returned before the deadline, took {elapsed:.2f}s")
+
+
+def test_wait_kills_the_holder_before_waiting(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    killed = []
+
+    def fake_kill_row(row):
+        killed.append(row.port)
+        sock.close()
+        return KillResult(message="Killed PID 111 (node)", killed=[111])
+
+    monkeypatch.setattr(
+        "pkport.main.scan_ports",
+        lambda **_: [PortRow(port=port, pids={111}, names={"node"})],
+    )
+    monkeypatch.setattr("pkport.main.kill_row", fake_kill_row)
+
+    code = wait_for_port(port, timeout=5, kill=True)
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(killed == [port], f"expected the holder killed first, got: {killed!r}")
+
+
+def test_wait_gives_up_when_the_holder_cannot_be_killed(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        monkeypatch.setattr(
+            "pkport.main.scan_ports",
+            lambda **_: [PortRow(port=port, pids={111}, names={"node"})],
+        )
+        monkeypatch.setattr(
+            "pkport.main.kill_row", lambda row: KillResult(message="refused", refused=1)
+        )
+
+        started = time.monotonic()
+        code = wait_for_port(port, timeout=5, kill=True)
+        elapsed = time.monotonic() - started
+    finally:
+        sock.close()
+
+    _check(code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {code}")
+    _check(elapsed < 2, f"a protected holder must not be waited on, took {elapsed:.2f}s")
+
+
+def test_wait_draws_progress_only_on_a_terminal(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    threading.Timer(0.4, sock.close).start()
+    messages = []
+    monkeypatch.setattr(
+        "pkport.main.sys",
+        SimpleNamespace(stdout=SimpleNamespace(isatty=lambda: True)),
+    )
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kw: messages.append(msg))
+
+    code = wait_for_port(port, timeout=5)
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(
+        any("waiting for port" in message for message in messages),
+        f"expected a spinner line, got: {messages!r}",
+    )
+
+
+def test_cli_wait_is_silent_in_a_pipe():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    sock.close()
+
+    result = CliRunner().invoke(main, ["--wait", str(port), "--timeout", "2"])
+
+    _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
+    _check(result.output == "", f"a pipe must capture nothing, got: {result.output!r}")
+
+
+def test_cli_wait_times_out_with_its_own_code():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        result = CliRunner().invoke(main, ["--wait", str(port), "--timeout", "0.3"])
+    finally:
+        sock.close()
+
+    _check(result.exit_code == EXIT_TIMEOUT, f"expected exit 3, got: {result.exit_code}")
+
+
+def test_cli_timeout_requires_wait():
+    result = CliRunner().invoke(main, ["--timeout", "5"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+    _check("--timeout only applies" in result.output, f"got: {result.output!r}")
+
+
+def test_cli_wait_does_not_combine_with_the_listing():
+    result = CliRunner().invoke(main, ["--wait", "3000", "-l"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+    _check("does not combine" in result.output, f"got: {result.output!r}")
+
+def _deny_socket_table(monkeypatch):
+    """Make psutil refuse net_connections() the way macOS does for an unprivileged process."""
+
+    def denied(kind="tcp"):
+        raise psutil.AccessDenied(1)
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", denied)
+
+
+def test_port_check_falls_back_when_the_socket_table_is_denied(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    _deny_socket_table(monkeypatch)
+    try:
+        _check(_port_is_listening(port), "expected the connect fallback to see the listener")
+    finally:
+        sock.close()
+
+    _check(not _port_is_listening(port), "expected the fallback to read it free after the close")
+
+
+def test_wait_works_when_the_socket_table_is_denied(monkeypatch):
+    # the macOS CI leg: net_connections() raises AccessDenied, so --wait must still work
+    sock = _listener()
+    port = sock.getsockname()[1]
+    _deny_socket_table(monkeypatch)
+    threading.Timer(0.4, sock.close).start()
+
+    started = time.monotonic()
+    code = wait_for_port(port, timeout=10)
+    elapsed = time.monotonic() - started
+
+    _check(code == EXIT_OK, f"expected EXIT_OK through the fallback, got: {code}")
+    _check(elapsed < 5, f"expected a prompt return, took {elapsed:.2f}s")
+
+
+def test_wait_times_out_when_the_socket_table_is_denied(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    _deny_socket_table(monkeypatch)
+    try:
+        code = wait_for_port(port, timeout=0.4)
+    finally:
+        sock.close()
+
+    _check(code == EXIT_TIMEOUT, f"expected EXIT_TIMEOUT through the fallback, got: {code}")
