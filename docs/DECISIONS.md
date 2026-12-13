@@ -490,3 +490,22 @@ guarantee is only "the port was observably clear at exit". That is still worth h
 Progress is drawn only when stdout is a TTY, so `pkport --wait 3000 && npm start` puts nothing in
 the pipe. `--timeout` without `--wait`, and `--wait` with the listing, are usage errors rather
 than silent no-ops, matching the `--json` + `-k` precedent.
+
+**macOS refuses the socket table to non-root, and the fallback must not open connections.**
+psutil's own `net_connections` says it: "on macOS this will fail with AccessDenied unless the
+process is owned by root", and it catches only `NoSuchProcess`, so one root-owned connection
+takes the whole call down. That surfaced as nine red tests on the `macos-latest` CI leg — the
+only tests that call `net_connections` for real, since every other test mocks it. So
+`_port_is_listening()` catches `AccessDenied` and asks the port directly through
+`_port_is_free()`.
+
+The first attempt at that fallback used `connect_ex()` and was wrong: a listener with a full
+accept backlog refuses or stalls new connections, so "cannot connect" started meaning "nothing
+is listening", and a `listen(1)` socket filled its backlog within two polls of a 200 ms loop.
+The fallback now tries `bind()`, which opens no connections and answers the question the next
+command is about to ask anyway. Its limit: a server bound to a single non-loopback address reads
+as free, because the probe binds loopback.
+
+This also implies a latent bug outside `--wait`: `collect_listening_ports()` calls
+`psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
+`AccessDenied` on an unprivileged macOS host. No CI job exercises that path for real.

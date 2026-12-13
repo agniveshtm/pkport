@@ -1,5 +1,6 @@
 import json
 import shutil
+import socket
 # bandit flags any subprocess import; the one call below has a fixed argv and no shell
 import subprocess  # nosec B404
 import sys
@@ -1394,6 +1395,25 @@ def run(
         list_plain(show_paths=show_paths, project=project, sort=sort)
 
 
+def _port_is_free(port: int) -> bool:
+    """Whether `port` can be bound on loopback right now.
+
+    The fallback for platforms that refuse the socket table to an unprivileged process. Asking
+    "can I bind it" rather than "can I connect to it" creates no connections, so repeated polls
+    cannot fill a listener's accept backlog and turn a busy port into a refused one. It answers
+    for a listener on `0.0.0.0` or `127.0.0.1`; a server bound to a single non-loopback address
+    would read as free, which is the price of asking without privileges.
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
 def _port_is_listening(port: int) -> bool:
     """Whether anything is listening on `port` right now.
 
@@ -1401,10 +1421,15 @@ def _port_is_listening(port: int) -> bool:
     sleep and reads name/username for every listener, so a wait loop built on it pays ~0.6s an
     iteration for an answer the socket table gives in about a millisecond.
     """
-    for conn in psutil.net_connections(kind="tcp"):
-        if conn.status == psutil.CONN_LISTEN and getattr(conn.laddr, "port", None) == port:
-            return True
-    return False
+    try:
+        for conn in psutil.net_connections(kind="tcp"):
+            if conn.status == psutil.CONN_LISTEN and getattr(conn.laddr, "port", None) == port:
+                return True
+        return False
+    except psutil.AccessDenied:
+        # macOS refuses the table unless every connection is root-owned - psutil says so
+        # outright and does not swallow it - so ask the port itself instead of failing the wait.
+        return not _port_is_free(port)
 
 
 def _clear_progress() -> None:

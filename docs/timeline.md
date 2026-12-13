@@ -286,3 +286,13 @@
 - Tests use a real throwaway listener rather than a fixed sleep, as the issue asked: bind an
   ephemeral loopback socket, close it on a timer, and assert the wait returns promptly; a second
   test holds the listener and asserts exit `3` at the deadline. 180 -> 192 tests.
+- Fixed the macOS CI leg for #29: `psutil.net_connections()` raises `AccessDenied` there unless
+  every connection is root-owned - psutil documents it and swallows only `NoSuchProcess` - so the
+  nine tests that bind a real listener went red while every mocked test stayed green.
+  `_port_is_listening()` now falls back to `_port_is_free()`. The first fallback used
+  `connect_ex()` and was wrong: a listener with a full accept backlog refuses connections, so
+  "cannot connect" read as "nothing listening", and a `listen(1)` socket filled up within two
+  polls. Binding instead opens no connections and is the question the next command asks anyway.
+- Noted while fixing it, not fixed here: `collect_listening_ports()` calls
+  `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
+  `AccessDenied` on an unprivileged macOS host. 195 tests.

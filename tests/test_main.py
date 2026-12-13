@@ -2607,3 +2607,50 @@ def test_cli_wait_does_not_combine_with_the_listing():
 
     _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
     _check("does not combine" in result.output, f"got: {result.output!r}")
+
+def _deny_socket_table(monkeypatch):
+    """Make psutil refuse net_connections() the way macOS does for an unprivileged process."""
+
+    def denied(kind="tcp"):
+        raise psutil.AccessDenied(1)
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", denied)
+
+
+def test_port_check_falls_back_when_the_socket_table_is_denied(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    _deny_socket_table(monkeypatch)
+    try:
+        _check(_port_is_listening(port), "expected the connect fallback to see the listener")
+    finally:
+        sock.close()
+
+    _check(not _port_is_listening(port), "expected the fallback to read it free after the close")
+
+
+def test_wait_works_when_the_socket_table_is_denied(monkeypatch):
+    # the macOS CI leg: net_connections() raises AccessDenied, so --wait must still work
+    sock = _listener()
+    port = sock.getsockname()[1]
+    _deny_socket_table(monkeypatch)
+    threading.Timer(0.4, sock.close).start()
+
+    started = time.monotonic()
+    code = wait_for_port(port, timeout=10)
+    elapsed = time.monotonic() - started
+
+    _check(code == EXIT_OK, f"expected EXIT_OK through the fallback, got: {code}")
+    _check(elapsed < 5, f"expected a prompt return, took {elapsed:.2f}s")
+
+
+def test_wait_times_out_when_the_socket_table_is_denied(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    _deny_socket_table(monkeypatch)
+    try:
+        code = wait_for_port(port, timeout=0.4)
+    finally:
+        sock.close()
+
+    _check(code == EXIT_TIMEOUT, f"expected EXIT_TIMEOUT through the fallback, got: {code}")
