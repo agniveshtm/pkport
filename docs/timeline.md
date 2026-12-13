@@ -273,3 +273,16 @@
   descending order with the unknowns at the end. 168 -> 180 tests, covering each key, the ties,
   the `None` case, the grouped row ordering by its lowest port, and the pointer staying on the
   same port across a refresh.
+- Implemented #29: `--wait PORT` blocks until nothing is listening, then exits 0, with
+  `--timeout N` as a ceiling rather than a duration. The poll deliberately avoids
+  `collect_listening_ports()` - that primes a CPU sample per pid behind a 100 ms sleep and reads
+  name/username for every listener, ~0.6 s an iteration, against ~1 ms for the filtered socket
+  table. The timeout got its own exit code (`3`), since 0/1/2 already mean killed, nothing to
+  kill and blocked.
+- `--kill` had to become a pair: the issue proposes `--wait PORT --kill`, but `--kill PORT` was
+  already spent on the kill flow, so the combination is `--wait P --kill P`. A failed kill on the
+  same port exits immediately instead of waiting out a holder that cannot be removed. Progress is
+  drawn only on a TTY, so a pipe captures nothing.
+- Tests use a real throwaway listener rather than a fixed sleep, as the issue asked: bind an
+  ephemeral loopback socket, close it on a timer, and assert the wait returns promptly; a second
+  test holds the listener and asserts exit `3` at the deadline. 180 -> 192 tests.

@@ -9,6 +9,10 @@ and `pkport.exe`.
 
 ### Added
 
+- `--wait PORT` blocks until nothing is listening on that port, then exits `0` — the inverse of
+  killing, for scripts that have to free a port before starting something. `--timeout N` is a
+  ceiling rather than a duration and gives up with its own exit code `3`; `--wait P --kill P`
+  frees the holder first. Progress is drawn only on a terminal, so a pipe captures nothing.
 - `--sort port|cpu|name` orders the listing and the picker's initial order. `cpu` sorts
   descending with unreadable samples last, and every key breaks ties by port so the list does not
   reshuffle itself between scans. The default order is unchanged.

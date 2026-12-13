@@ -2,6 +2,7 @@ import io
 import json
 # only to name TimeoutExpired; no process is ever started here
 import subprocess  # nosec B404
+import socket
 import sys
 import threading
 import time
@@ -23,6 +24,7 @@ from pkport.main import (
     EXIT_BLOCKED,
     EXIT_NOTHING,
     EXIT_OK,
+    EXIT_TIMEOUT,
     CUSTOM_PORT_REQUEST,
     DOCKER_CACHE_TTL,
     KillResult,
@@ -43,6 +45,7 @@ from pkport.main import (
     interactive_tui,
     _install_refresh,
     _belongs_to_project,
+    _port_is_listening,
     _matches_query,
     _search_box_tokens,
     _record_refresh_failure,
@@ -60,6 +63,7 @@ from pkport.main import (
     select_row,
     sort_rows,
     validate_port,
+    wait_for_port,
 )
 from pkport.ui import HINT
 
@@ -2439,3 +2443,167 @@ def test_resorting_keeps_the_pointer_on_the_same_port(monkeypatch):
 
     # down was on 8080 while it sorted second; after the refresh it sorts first
     _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
+
+def _listener():
+    """A real listening socket on an ephemeral loopback port; the caller closes it."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    return sock
+
+
+def test_wait_has_its_own_exit_code():
+    codes = {EXIT_OK, EXIT_NOTHING, EXIT_BLOCKED, EXIT_TIMEOUT}
+
+    _check(len(codes) == 4, f"a timeout must not collide with the kill codes, got: {codes!r}")
+
+
+def test_port_is_listening_tracks_a_real_listener():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        _check(_port_is_listening(port), "expected the bound socket to be visible")
+    finally:
+        sock.close()
+
+    _check(not _port_is_listening(port), "expected the port to read clear after the close")
+
+
+def test_wait_returns_immediately_when_the_port_is_free():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    sock.close()
+
+    started = time.monotonic()
+    code = wait_for_port(port, timeout=5)
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(time.monotonic() - started < 1.0, "an already free port must not be waited on")
+
+
+def test_wait_returns_as_soon_as_the_port_frees():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    threading.Timer(0.4, sock.close).start()
+
+    started = time.monotonic()
+    code = wait_for_port(port, timeout=10)
+    elapsed = time.monotonic() - started
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(elapsed < 5, f"expected a prompt return, took {elapsed:.2f}s")
+
+
+def test_wait_times_out_while_the_listener_stays():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        started = time.monotonic()
+        code = wait_for_port(port, timeout=0.3)
+        elapsed = time.monotonic() - started
+    finally:
+        sock.close()
+
+    _check(code == EXIT_TIMEOUT, f"expected EXIT_TIMEOUT, got: {code}")
+    _check(elapsed >= 0.3, f"returned before the deadline, took {elapsed:.2f}s")
+
+
+def test_wait_kills_the_holder_before_waiting(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    killed = []
+
+    def fake_kill_row(row):
+        killed.append(row.port)
+        sock.close()
+        return KillResult(message="Killed PID 111 (node)", killed=[111])
+
+    monkeypatch.setattr(
+        "pkport.main.scan_ports",
+        lambda **_: [PortRow(port=port, pids={111}, names={"node"})],
+    )
+    monkeypatch.setattr("pkport.main.kill_row", fake_kill_row)
+
+    code = wait_for_port(port, timeout=5, kill=True)
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(killed == [port], f"expected the holder killed first, got: {killed!r}")
+
+
+def test_wait_gives_up_when_the_holder_cannot_be_killed(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        monkeypatch.setattr(
+            "pkport.main.scan_ports",
+            lambda **_: [PortRow(port=port, pids={111}, names={"node"})],
+        )
+        monkeypatch.setattr(
+            "pkport.main.kill_row", lambda row: KillResult(message="refused", refused=1)
+        )
+
+        started = time.monotonic()
+        code = wait_for_port(port, timeout=5, kill=True)
+        elapsed = time.monotonic() - started
+    finally:
+        sock.close()
+
+    _check(code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {code}")
+    _check(elapsed < 2, f"a protected holder must not be waited on, took {elapsed:.2f}s")
+
+
+def test_wait_draws_progress_only_on_a_terminal(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    threading.Timer(0.4, sock.close).start()
+    messages = []
+    monkeypatch.setattr(
+        "pkport.main.sys",
+        SimpleNamespace(stdout=SimpleNamespace(isatty=lambda: True)),
+    )
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kw: messages.append(msg))
+
+    code = wait_for_port(port, timeout=5)
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(
+        any("waiting for port" in message for message in messages),
+        f"expected a spinner line, got: {messages!r}",
+    )
+
+
+def test_cli_wait_is_silent_in_a_pipe():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    sock.close()
+
+    result = CliRunner().invoke(main, ["--wait", str(port), "--timeout", "2"])
+
+    _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
+    _check(result.output == "", f"a pipe must capture nothing, got: {result.output!r}")
+
+
+def test_cli_wait_times_out_with_its_own_code():
+    sock = _listener()
+    port = sock.getsockname()[1]
+    try:
+        result = CliRunner().invoke(main, ["--wait", str(port), "--timeout", "0.3"])
+    finally:
+        sock.close()
+
+    _check(result.exit_code == EXIT_TIMEOUT, f"expected exit 3, got: {result.exit_code}")
+
+
+def test_cli_timeout_requires_wait():
+    result = CliRunner().invoke(main, ["--timeout", "5"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+    _check("--timeout only applies" in result.output, f"got: {result.output!r}")
+
+
+def test_cli_wait_does_not_combine_with_the_listing():
+    result = CliRunner().invoke(main, ["--wait", "3000", "-l"])
+
+    _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
+    _check("does not combine" in result.output, f"got: {result.output!r}")

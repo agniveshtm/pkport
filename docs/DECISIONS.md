@@ -457,3 +457,36 @@ A test changes the order between scans and asserts the pick still lands on 8080.
 
 `name` was written as "possibly" in the issue and is included: it is cheap, and scrolling a long
 list by process is a real use. Ties fall back to port, as everywhere else.
+
+## 2026-12-13 — `--wait` polls the socket table, and `--kill` had to become a pair
+
+Waiting is the inverse of killing, for the script shape that frees a port before starting
+something. `--wait PORT` returns the moment the port stops listening, and `--timeout N` is a
+ceiling rather than a duration: it spends N seconds only if the port never frees.
+
+**The poll must not reuse the scan.** `collect_listening_ports()` primes a CPU sample per pid
+behind a 100 ms sleep and reads `name`/`username` for every listener, which the issue measured at
+~0.6 s an iteration. A wait loop built on it would spend most of its life doing work whose answer
+it discards. `_port_is_listening()` reads `psutil.net_connections(kind="tcp")` and filters for
+the port — about a millisecond — so the loop can poll every 200 ms and still cost nothing.
+
+**The timeout needed its own exit code.** `0`/`1`/`2` already mean killed / nothing to kill /
+blocked, and a timeout is none of those; it is now `3`. That is the whole reason the issue
+cross-references the exit-code work: a script has to be able to tell "it freed" from "I gave up"
+without parsing prose, and `&&` chains only on `0`.
+
+**`--kill` could not be a boolean.** The issue proposes `--wait PORT --kill`, but this CLI already
+spends `--kill PORT` on the kill flow, so a flag of the same name is impossible. The combination
+is spelled `--wait P --kill P` instead: give it the same port to free it first, then wait. Any
+other pair (`--wait A --kill B`) kills B and then waits on A, and when the two ports are the same
+a failed kill exits immediately rather than sitting until the deadline — waiting cannot fix a
+holder that is protected or permission-denied.
+
+**The wait is observational, and the docs say so.** Nothing is bound, reserved or held, so
+anything can take the port between `--wait` returning and the next command binding it. The
+guarantee is only "the port was observably clear at exit". That is still worth having: it is what
+`-k && runserver` cannot promise, because killing a process does not free its socket instantly.
+
+Progress is drawn only when stdout is a TTY, so `pkport --wait 3000 && npm start` puts nothing in
+the pipe. `--timeout` without `--wait`, and `--wait` with the listing, are usage errors rather
+than silent no-ops, matching the `--json` + `-k` precedent.

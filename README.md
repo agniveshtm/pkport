@@ -137,6 +137,8 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `pkport --filter-cwd`   | Keep only processes whose working directory or executable is in this project |
 | `pkport --json`         | Print the listing as JSON (always the non-interactive path) |
 | `pkport --sort KEY`     | Order the listing and the picker's initial order: `port` (default), `cpu`, `name` |
+| `pkport --wait PORT`    | Block until nothing is listening on PORT, then exit 0 |
+| `pkport --timeout N`    | Give up waiting after N seconds; exits `3`           |
 | `pkport --paths`        | Include each process's executable path                   |
 | `pkport --kill PORT` / `-k PORT` | Kill the process listening on `PORT`          |
 | `pkport -y` / `--yes`   | Skip the confirmation prompt (used with `--kill`)        |
@@ -155,6 +157,7 @@ pkport -k 8080 -y     # kill whatever is on port 8080, no questions asked
 | `0` | A process was terminated |
 | `1` | Nothing to kill — not listening, no PID, or already gone |
 | `2` | Found but not killed — protected, permission denied, declined, or no terminal for confirmation |
+| `3` | `--wait` reached its timeout: the port was still listening |
 
 ### JSON output
 
@@ -212,6 +215,34 @@ rather than a silent mix of formats.
 Every key breaks ties by port ascending, so a list sorted by CPU does not reshuffle itself
 between scans when two processes sit at the same number. An unreadable sample sorts last rather
 than as `0.0`, because a denied read is not an idle process.
+
+### Waiting for a port
+
+`--wait PORT` blocks until nothing is listening on that port, then exits `0`. It is the inverse
+of killing, for the script shape that has to free a port before starting something:
+
+```bash
+pkport --wait 8000 && python manage.py runserver      # start once it clears
+pkport --wait 8000 --timeout 30 || echo "still busy"  # give up loudly instead of hanging
+```
+
+It is a poll loop, not a reservation: the port is never bound or held, so anything can take it
+between `--wait` returning and your server binding. What it does guarantee is that the port was
+observably clear at exit time, which is what `-k && runserver` cannot promise -- killing a
+process does not free its socket instantly.
+
+`--timeout N` is a ceiling, not a duration: the command returns the moment the port frees, and
+only spends N seconds if it never does. Without it the wait has no deadline, so pass one in a
+script.
+
+`--kill` is not a boolean here, because it already takes a port. Give it the same port to free it
+first, then wait:
+
+```bash
+pkport --wait 8000 --kill 8000 -y && python manage.py runserver
+```
+
+Progress is drawn only on a terminal, so a pipe captures nothing.
 
 ## Benchmark
 

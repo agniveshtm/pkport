@@ -184,6 +184,13 @@ MAX_REFRESH_FAILURES = 3
 EXIT_OK = 0  # at least one process was terminated
 EXIT_NOTHING = 1  # nothing to kill: not listening, no PID, or already gone
 EXIT_BLOCKED = 2  # found, but not killed: protected, denied, declined, or no terminal
+EXIT_TIMEOUT = 3  # --wait gave up: the port was still listening at the deadline
+
+# How often --wait re-reads the socket table. Cheap enough to poll tightly because it never
+# samples CPU or reads process attributes; see _port_is_listening().
+WAIT_POLL_INTERVAL = 0.2
+
+_SPINNER = "|/-\\"
 
 
 class CustomPortRequest:
@@ -1387,6 +1394,61 @@ def run(
         list_plain(show_paths=show_paths, project=project, sort=sort)
 
 
+def _port_is_listening(port: int) -> bool:
+    """Whether anything is listening on `port` right now.
+
+    Deliberately not collect_listening_ports(): that primes a CPU sample per pid with a ~100ms
+    sleep and reads name/username for every listener, so a wait loop built on it pays ~0.6s an
+    iteration for an answer the socket table gives in about a millisecond.
+    """
+    for conn in psutil.net_connections(kind="tcp"):
+        if conn.status == psutil.CONN_LISTEN and getattr(conn.laddr, "port", None) == port:
+            return True
+    return False
+
+
+def _clear_progress() -> None:
+    click.echo("\r" + " " * 64 + "\r", nl=False)
+
+
+def wait_for_port(port: int, timeout: float | None = None, kill: bool = False) -> int:
+    """Block until `port` stops listening, then report through the exit code.
+
+    The wait is observational: nothing is bound, reserved or held, and the only thing blocked
+    is this process. Progress is drawn only on a terminal, so a pipe captures silence.
+    """
+    if kill and _port_is_listening(port):
+        row = resolve_port(scan_ports(), port)
+        if row is not None:
+            result = kill_row(row)
+            click.echo(click.style(result.message, fg=result.color))
+            if result.exit_code == EXIT_BLOCKED:
+                # protected or permission-denied: waiting cannot free it, so say so now
+                # rather than sit until the deadline
+                return EXIT_BLOCKED
+
+    interactive = sys.stdout.isatty()
+    started = monotonic()
+    deadline = None if timeout is None else started + timeout
+    frame = 0
+    while _port_is_listening(port):
+        if deadline is not None and monotonic() >= deadline:
+            if interactive:
+                _clear_progress()
+            return EXIT_TIMEOUT
+        if interactive:
+            spin = _SPINNER[frame % len(_SPINNER)]
+            click.echo(
+                f"\r{spin} waiting for port {port} to free ({monotonic() - started:.0f}s)",
+                nl=False,
+            )
+            frame += 1
+        sleep(WAIT_POLL_INTERVAL)
+    if interactive:
+        _clear_progress()
+    return EXIT_OK
+
+
 def kill_port_flow(port: int, assume_yes: bool) -> int:
     """Kill `port`; return the process exit code for the outcome."""
     print_banner(f"Kill process on port {port}")
@@ -1439,15 +1501,41 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
     help="Order the listing, and the picker's initial order.",
 )
 @click.option(
+    "--wait",
+    "wait_port",
+    type=click.IntRange(1, 65535),
+    help="Block until nothing is listening on PORT, then exit 0.",
+)
+@click.option(
+    "--timeout",
+    "wait_timeout",
+    type=click.FloatRange(min=0),
+    help="Give up waiting after N seconds (with --wait); exits 3.",
+)
+@click.option(
     "--kill", "-k",
     type=click.IntRange(1, 65535),
     help="Kill the TCP process listening on PORT.",
 )
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
-def main(ctx, list_, kill, yes, filter_cwd, paths, as_json, sort_key):
+def main(
+    ctx, list_, kill, yes, filter_cwd, paths, as_json, sort_key, wait_port, wait_timeout
+):
     """Discover and kill dev server ports"""
     project = project_root() if filter_cwd else None
+    if wait_timeout is not None and wait_port is None:
+        raise click.UsageError("--timeout only applies to --wait")
+    if wait_port is not None:
+        if list_ or as_json:
+            raise click.UsageError("--wait does not combine with the listing")
+        # the issue's "kill then wait". --kill already takes a PORT here, so the combination is
+        # `--wait P --kill P` rather than a boolean modifier; any other pair kills then waits.
+        if kill is not None:
+            code = kill_port_flow(kill, yes)
+            if kill == wait_port and code != EXIT_OK:
+                ctx.exit(code)  # could not free it, so waiting would only time out
+        ctx.exit(wait_for_port(wait_port, wait_timeout))
     if as_json and kill is not None:
         raise click.UsageError("--json describes the listing; -k reports through its exit code")
     if list_ or as_json:
