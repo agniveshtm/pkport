@@ -509,3 +509,43 @@ as free, because the probe binds loopback.
 This also implies a latent bug outside `--wait`: `collect_listening_ports()` calls
 `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
 `AccessDenied` on an unprivileged macOS host. No CI job exercises that path for real.
+
+## 2026-12-14 — A refused socket table falls back to lsof, and the list says it is partial
+
+The latent bug above is fixed rather than latent, in #47. The guard `_port_is_listening()` got
+was never the whole answer for the listing, because there the port is not known: "is 8000
+listening" can be asked without the table, "what is listening" cannot.
+
+**Three options, and why lsof won.** Warn and print an empty table: cheap, but "no listeners"
+becomes a lie and the tool looks broken on the one platform where it isn't. Warn and exit
+non-zero: honest, but it breaks any script that treats `-l` as list-or-fail, and the user is
+still left without an answer. Fall back to `lsof -nP -iTCP -sTCP:LISTEN`: returns the
+connections that user may see — which is also the set they can kill, since terminating a
+root-owned listener wants the same privilege that reading the table wanted. So the partial list
+is the actionable one here, not a degraded one.
+
+**Only (port, pid) comes from lsof.** Name, path, user and cpu stay `psutil.Process` reads,
+exactly as before, so the two sources cannot disagree about a row's shape and `ProcCache` still
+works unchanged. `-F pn` asks for nothing else: the address tail is the port, `-nP` keeps it
+numeric, and the command field is deliberately not requested because it is the only one that
+could carry bytes no locale decode agrees on.
+
+**The fallback is announced, not silent.** The refusal is a property of the environment, not of
+any row, so it is `_LAST_SCAN_PARTIAL` rather than a field on `PortRow`: a warning above the
+plain table, a `⚠ partial list` in the picker header beside the existing `⚠ auto-refresh
+stopped`, and stderr under `--json` so stdout stays a document — the same split the project
+filter's fail-open already uses (`err=as_json`). An empty *and* refused scan also gets its own
+sentence, because "No TCP ports are being listened on" is false when the table was never
+readable.
+
+**lsof exits 1 when it matched nothing.** That is an answer, so 0 and 1 are parsed and 2+ is
+discarded. A timeout, a missing binary or an error status degrades to no rows rather than a
+traceback, the same silence the Docker query uses.
+
+**Cost.** lsof walks every process' file table, the slowest thing in a scan, and it now runs on
+every refresh tick of a picker that was refused. Accepted: the alternative is no list at all, and
+the tick is 2 s. `LSOF_QUERY_TIMEOUT` caps it at 3 s so a wedged lsof cannot hang the picker.
+
+**Not verified on macOS.** Every new test raises `AccessDenied` from a mocked
+`net_connections`, so what is proven is pkport's handling, not psutil's actual trigger condition
+or lsof's output on that platform. Reproducing on a real Mac remains open on #47.

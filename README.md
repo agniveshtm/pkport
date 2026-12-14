@@ -44,6 +44,8 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 - **Cross-platform** — Linux, macOS, and Windows.
 
 > **Permissions:** Some system processes guard their details (e.g. the owner shown under `USER`, the executable path shown under `p`, and the `CPU` reading) and block termination. In those cases the affected rows show `?` for the blocked column and killing may require elevated **admin / root privileges**, depending on your OS.
+>
+> On **macOS** the socket table itself is root-only, so an unprivileged run falls back to `lsof` and lists the connections that user may see — which are also the only ones they could kill. That list is partial by definition, and pkport says so: a warning above the table, a `⚠ partial list` marker in the picker header, and a note on stderr under `--json`.
 
 ## Architecture
 

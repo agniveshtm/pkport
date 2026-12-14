@@ -7,6 +7,15 @@ and `pkport.exe`.
 
 ## [Unreleased]
 
+### Fixed
+
+- The scan no longer dies when the socket table is refused, which macOS does for an unprivileged
+  process unless every connection is root-owned. It falls back to `lsof`, which still lists the
+  connections that user may see — also the only ones they could kill — and says so rather than
+  passing a partial list off as the whole one: the table gets a warning above it, `--json` puts
+  that warning on stderr so stdout stays a document, and the picker header carries a `⚠`.
+  Fixed for #47.
+
 ## [0.6.0] — 2026-12-13
 
 ### Added

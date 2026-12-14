@@ -296,3 +296,24 @@
 - Noted while fixing it, not fixed here: `collect_listening_ports()` calls
   `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
   `AccessDenied` on an unprivileged macOS host. 195 tests.
+
+## 2026-12-14
+
+- Released v0.6.0: tag on the bump commit, `release` and `test` both green, wheel, sdist and
+  `pkport.exe` published.
+- Implemented #47, the latent bug noted above. The scan tries the socket table first and, when
+  it is refused, reads `(port, pid)` pairs out of `lsof -nP -iTCP -sTCP:LISTEN -F pn`; name,
+  path, user and cpu stay `psutil.Process` reads, so rows are shaped identically either way.
+  Chose the fallback over an empty list with a warning because the connections lsof shows are
+  also the only ones an unprivileged user could kill.
+- The refusal is reported rather than hidden: `_LAST_SCAN_PARTIAL` drives a warning above the
+  plain table, a `⚠ partial list` in the picker header, and stderr under `--json` so stdout
+  stays a document. Empty-and-refused gets its own sentence, since "No TCP ports are being
+  listened on" would be false. lsof exit 1 ("matched nothing") counts as an answer; 2 and up do
+  not. 195 -> 211 tests, covering the fallback, a missing or wedged lsof, a non-zero exit, the
+  field parser's address forms, and both front ends' notes.
+- Verified end to end through the real CLI with `net_connections` forced to raise: `-l` renders
+  the lsof rows, `--json` emits a parseable array with the warning on stderr, and a refused
+  table with nothing to show prints the two honest lines instead of a traceback. Not verified on
+  macOS itself - the tests mock the refusal, so psutil's real trigger condition and lsof's real
+  output are still an open item on #47.
