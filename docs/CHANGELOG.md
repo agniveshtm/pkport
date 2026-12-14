@@ -7,6 +7,8 @@ and `pkport.exe`.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-13
+
 ### Added
 
 - `--wait PORT` blocks until nothing is listening on that port, then exits `0` — the inverse of
@@ -41,7 +43,7 @@ and `pkport.exe`.
   so a release cannot pick up a newer build backend or a re-resolved dependency set than the
   one that was reviewed.
 
-## [0.5.0]
+## [0.5.0] — 2026-12-04
 
 ### Added
 
@@ -163,7 +165,8 @@ and `pkport.exe`.
   (PyInstaller, UPX disabled).
 - `README.md` with install paths for `uv tool`, `pipx`, `pip`, wheel, and `.exe`.
 
-[Unreleased]: https://github.com/agniveshtm/pkport/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/agniveshtm/pkport/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/agniveshtm/pkport/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/agniveshtm/pkport/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/agniveshtm/pkport/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/agniveshtm/pkport/compare/v0.2.0...v0.3.0

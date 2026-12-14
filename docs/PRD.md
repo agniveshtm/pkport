@@ -67,6 +67,13 @@ It ships as a Python package (`uv` / `pipx` / `pip`) and as a standalone Windows
    right one gets killed.
 8. **Non-interactive environment.** Stdout is piped, so `pkport` falls back to a plain
    listing instead of trying to draw a picker.
+9. **Feed a script.** A script wants the list, not a picture of it: `pkport -l --json` emits
+   rows as objects, so nothing parses column positions that move whenever a column is added.
+10. **Find what's eating the machine.** `pkport --sort cpu` puts the busiest process first and
+    unreadable samples last, instead of leaving that to a scan down the CPU column.
+11. **Free a port before starting something.** A restart loop kills the holder and then waits
+    for the socket to actually clear (`pkport --wait 8000 --timeout 30`) rather than assuming
+    the kill was enough and racing the release.
 
 ## Success Criteria
 
@@ -82,3 +89,6 @@ It ships as a Python package (`uv` / `pipx` / `pip`) and as a standalone Windows
   `pkport -k PORT -y`, plus the non-TTY fallback.
 - Installing via `uv tool`, `pipx`, `pip`, wheel, or the `.exe` yields a working
   `pkport` command.
+- The listing is usable from a script: `--json` needs no column parsing, `--sort` reorders the
+  rows without letting them reshuffle between scans, and `--wait` reports through a
+  distinguishable exit code (`3` on timeout) rather than prose.

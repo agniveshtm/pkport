@@ -277,7 +277,7 @@ uv tool install git+https://github.com/agniveshtm/pkport.git
 pkport
 ```
 
-> **Tip:** For reproducible installs, pin to a specific release tag, e.g. `git+https://github.com/agniveshtm/pkport.git@v0.1.0`.
+> **Tip:** For reproducible installs, pin to a specific release tag, e.g. `git+https://github.com/agniveshtm/pkport.git@v0.6.0`.
 
 ### Install via pipx
 
@@ -286,7 +286,7 @@ pipx install git+https://github.com/agniveshtm/pkport.git
 pkport
 ```
 
-> **Tip:** For reproducible installs, pin to a specific release tag, e.g. `git+https://github.com/agniveshtm/pkport.git@v0.1.0`.
+> **Tip:** For reproducible installs, pin to a specific release tag, e.g. `git+https://github.com/agniveshtm/pkport.git@v0.6.0`.
 
 ### Install via pip
 
@@ -295,7 +295,7 @@ pip install git+https://github.com/agniveshtm/pkport.git
 pkport
 ```
 
-> **Tip:** For reproducible installs, pin to a specific release tag, e.g. `git+https://github.com/agniveshtm/pkport.git@v0.1.0`.
+> **Tip:** For reproducible installs, pin to a specific release tag, e.g. `git+https://github.com/agniveshtm/pkport.git@v0.6.0`.
 
 ### Install via Executable (.exe)
 
@@ -307,7 +307,7 @@ Run `pkport.exe` directly — no Python installation required
 
 Download `pkport-<version>-py3-none-any.whl` from [Releases](https://github.com/agniveshtm/pkport/releases)
 
-Install it (replace `<version>` with the actual version from the release, e.g. `0.1.0`):
+Install it (replace `<version>` with the actual version from the release, e.g. `0.6.0`):
 
 ```bash
 cd Downloads
@@ -354,7 +354,7 @@ uv tool install --force git+https://github.com/agniveshtm/pkport.git
 Or pin a specific release:
 
 ```bash
-uv tool install --force git+https://github.com/agniveshtm/pkport.git@v0.4.0
+uv tool install --force git+https://github.com/agniveshtm/pkport.git@v0.6.0
 ```
 
 Other install methods:
