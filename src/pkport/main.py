@@ -760,7 +760,7 @@ def kill_row(row: Row) -> KillResult:
         alive = []
     stalled = len(alive)
 
-    names = ", ".join(sorted(row.names))
+    names = _printable(", ".join(sorted(row.names)))
     if killed:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
         if alive:
@@ -800,7 +800,7 @@ def is_protected_process(proc: psutil.Process) -> bool:
 
 
 def system_warning(row: Row) -> str:
-    names = ", ".join(sorted(row.names)) or "an unknown system process"
+    names = _printable(", ".join(sorted(row.names))) or "an unknown system process"
     return (
         f"⚠️  {ports_label(row)} is held by a system-level process ({names}). "
         "Killing it may crash or destabilize the operating system."
@@ -842,18 +842,30 @@ def _ports_cell(row: Row, width: int) -> str:
     return text[: width - 1] + "…"
 
 
+def _printable(text: str) -> str:
+    """Text fit for a terminal: every non-printable character becomes `?`.
+
+    Process names, owners, paths and container names are chosen by the other side — a local
+    process picks its own name — and a terminal emulator executes the escape sequences it is
+    handed, so a row is sanitised on the way out rather than trusted. One character for one,
+    so a name that carried control bytes still occupies the width its column was sized for.
+    The model keeps the raw value: `--json` is not a terminal, and `json.dumps` escapes it.
+    """
+    return "".join(ch if ch.isprintable() else "?" for ch in text)
+
+
 def _cells(row: Row, show_paths: bool) -> list[str]:
     pids = ", ".join(map(str, sorted(row.pids))) or "-"
-    users = ", ".join(sorted(row.users)) or "?"
-    names = ", ".join(sorted(row.names)) or "?"
-    containers = ", ".join(sorted(row.containers))
+    users = _printable(", ".join(sorted(row.users))) or "?"
+    names = _printable(", ".join(sorted(row.names))) or "?"
+    containers = _printable(", ".join(sorted(row.containers)))
     label = f"{names} ({containers})" if containers else names
     name_cell = f"{label} ⚠" if is_system_process(row) else label
     cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
     ports_width = _columns(show_paths, isinstance(row, ProcessRow))[0][1]
     cells = [_ports_cell(row, ports_width), pids, name_cell, users, cpu]
     if show_paths:
-        cells.append(", ".join(sorted(row.paths)) or "?")
+        cells.append(_printable(", ".join(sorted(row.paths))) or "?")
     return cells
 
 

@@ -326,3 +326,11 @@
   the release. All four are now pinned to `11d5960a326750d5838078e36cf38b85af677262`, which is
   what `v4` resolved to at the time (v4.4.0) — the pipeline behaves as before, and the tag can
   no longer move under it. Every `uses:` in both workflows is now a 40-character SHA.
+- Implemented #50, the other half of the v0.5.0 audit lead that the new audit confirmed:
+  process names, owners, executable paths and container names reached the terminal raw, and a
+  local process picks its own name. `_printable()` replaces every non-printable character with
+  `?` at the three builders that print a row — `_cells()` (table and picker),
+  `system_warning()` and the names in `kill_row()`'s message — one character for one, so the
+  column widths do not move. Sanitised at the render boundary rather than at ingestion, which
+  keeps `--json` faithful: `json.dumps` escapes the bytes and a script still reads the true
+  name. 211 -> 217 tests; the fixtures include an OSC 52 clipboard write and a title set.

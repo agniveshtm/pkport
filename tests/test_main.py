@@ -65,6 +65,7 @@ from pkport.main import (
     scan_ports,
     select_row,
     sort_rows,
+    system_warning,
     validate_port,
     wait_for_port,
 )
@@ -614,6 +615,82 @@ def test_format_row_renders_zero_cpu_as_zero():
 
     _check("0.0%" in line, f"expected an explicit 0.0%, got: {line!r}")
     _check("?" not in line, f"0.0 CPU is known, not unknown, got: {line!r}")
+
+
+# A clipboard write and a title set - the two effects a hostile process name aims for.
+OSC = "\x1b]52;c;Zm9v\x07"
+
+
+def test_format_row_strips_control_characters_from_every_field():
+    row = PortRow(
+        port=8080,
+        pids={123},
+        names={f"node{OSC}"},
+        users={"agniv\x1b[31m"},
+        paths={"/srv/\x1b[2Jrun"},
+        containers={f"web{OSC}"},
+        cpu=0.0,
+    )
+
+    line = format_row(row, show_paths=True)
+
+    _check("\x1b" not in line and "\x07" not in line, f"control bytes reached the row: {line!r}")
+    _check("node" in line and "web" in line, f"expected the names to survive: {line!r}")
+    _check("/srv/" in line, f"expected the path to survive: {line!r}")
+
+
+def test_a_control_character_costs_exactly_one_column():
+    dirty = PortRow(port=8080, pids={1}, names={"ab\x1bcd"}, users={"u"}, cpu=0.0)
+    clean = PortRow(port=8080, pids={1}, names={"ab?cd"}, users={"u"}, cpu=0.0)
+
+    _check(
+        format_row(dirty) == format_row(clean),
+        f"a replaced byte must hold its column: {format_row(dirty)!r} vs {format_row(clean)!r}",
+    )
+
+
+def test_system_warning_strips_control_characters():
+    row = PortRow(port=8080, pids={4}, names={"systemd", f"evil{OSC}"})
+
+    warning = system_warning(row)
+
+    _check("\x1b" not in warning and "\x07" not in warning, f"control bytes reached it: {warning!r}")
+    _check("systemd" in warning, f"expected the system name to survive: {warning!r}")
+
+
+def test_kill_row_message_strips_control_characters(monkeypatch):
+    row = PortRow(port=8080, pids={123}, names={f"node{OSC}"})
+    proc = _FakeProcess(123)
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([proc], []))
+
+    result = kill_row(row)
+
+    _check("Killed" in result.message, f"expected a kill message, got: {result.message!r}")
+    _check("\x1b" not in result.message, f"control bytes reached the message: {result.message!r}")
+
+
+def test_the_picker_shows_the_sanitised_name(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={f"node{OSC}"}, users={"agniv"}, cpu=0.0)]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows)
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check(titles, "expected a row choice")
+    _check(
+        all("\x1b" not in title for title in titles),
+        f"control bytes reached the picker: {titles!r}",
+    )
+
+
+def test_json_keeps_the_raw_name():
+    """Only the terminal is escaped for: `--json` is not a terminal."""
+    row = PortRow(port=8080, pids={123}, names={f"node{OSC}"})
+
+    _check(
+        row_payload(row)["names"] == [f"node{OSC}"],
+        f"expected the raw name in the payload, got: {row_payload(row)['names']!r}",
+    )
 
 
 def test_is_system_process_low_pid_is_system_on_windows(monkeypatch):
