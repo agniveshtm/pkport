@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import socket
 # bandit flags any subprocess import; the one call below has a fixed argv and no shell
@@ -478,20 +479,18 @@ def _psutil_listening_sockets() -> list[tuple[int, int | None]]:
     return sockets
 
 
-def _lsof_executable() -> str | None:
-    """lsof's path, or None.
+def _lsof_path() -> str:
+    """The PATH to find lsof on: the caller's, plus the directories macOS keeps it in.
 
-    macOS ships it in /usr/sbin, which is on the default PATH but not necessarily on the
-    one a virtualenv or a service manager hands us, so the usual locations are checked
-    directly rather than betting the whole fallback on the lookup agreeing.
+    lsof lives in /usr/sbin, which the default PATH has but the one a virtualenv or a
+    service manager hands us may not. The argv keeps the name a literal — no variable
+    command word for a scanner to lose track of — so widening the PATH, for both the
+    lookup and the spawn, is what makes that literal find the binary anyway.
     """
-    found = shutil.which("lsof")
-    if found is not None:
-        return found
-    for candidate in ("/usr/sbin/lsof", "/usr/bin/lsof"):
-        if Path(candidate).is_file():
-            return candidate
-    return None
+    path = os.environ.get("PATH", "")
+    entries = path.split(os.pathsep) if path else []
+    extra = [directory for directory in ("/usr/sbin", "/usr/bin") if directory not in entries]
+    return os.pathsep.join(entries + extra)
 
 
 def _parse_lsof_sockets(stdout: str) -> list[tuple[int, int | None]]:
@@ -522,16 +521,17 @@ def _parse_lsof_sockets(stdout: str) -> list[tuple[int, int | None]]:
 
 def _lsof_listening_sockets() -> list[tuple[int, int | None]]:
     """The same (port, pid) pairs, for a platform that refuses the socket table."""
-    executable = _lsof_executable()
-    if executable is None:
+    path = _lsof_path()
+    if shutil.which("lsof", path=path) is None:
         return []
     try:
         completed = subprocess.run(  # nosec B603 B607
-            [executable, "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
             capture_output=True,
             text=True,
             timeout=LSOF_QUERY_TIMEOUT,
             check=False,
+            env={**os.environ, "PATH": path},
         )
     except (OSError, subprocess.SubprocessError):
         return []

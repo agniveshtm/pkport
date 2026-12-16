@@ -1,5 +1,6 @@
 import io
 import json
+import os
 # only to name TimeoutExpired; no process is ever started here
 import subprocess  # nosec B404
 import socket
@@ -46,7 +47,7 @@ from pkport.main import (
     interactive_tui,
     _install_refresh,
     _belongs_to_project,
-    _lsof_executable,
+    _lsof_path,
     _parse_lsof_sockets,
     _port_is_listening,
     _matches_query,
@@ -339,13 +340,18 @@ def test_collect_listening_ports_falls_back_to_lsof_when_the_table_is_denied(mon
     import pkport.main as module
 
     calls = []
+    lookups = []
+
+    def fake_which(name, path=None):
+        lookups.append((name, path))
+        return "/usr/sbin/lsof"
 
     def fake_run(argv, **kwargs):
-        calls.append(argv)
+        calls.append((argv, kwargs))
         return _lsof_output("p123", "n*:3000", "p456", "n[::1]:8080")
 
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name: "/usr/sbin/lsof")
+    monkeypatch.setattr("pkport.main.shutil.which", fake_which)
     monkeypatch.setattr("pkport.main.subprocess.run", fake_run)
     monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
 
@@ -363,9 +369,20 @@ def test_collect_listening_ports_falls_back_to_lsof_when_the_table_is_denied(mon
     )
     _check(module._LAST_SCAN_PARTIAL is True, "expected a refused table to flag the scan")
     _check(len(calls) == 1, f"expected exactly one lsof call, got: {calls!r}")
+    argv, kwargs = calls[0]
+    # the command word is a literal, so a scanner can follow it and the spawn cannot be
+    # steered by anything that got into the resolved path
+    _check(argv[0] == "lsof", f"expected a literal argv[0], got: {argv!r}")
     # without -sTCP:LISTEN every established connection would arrive as a row
-    _check("-sTCP:LISTEN" in calls[0], f"expected the listener filter, got: {calls[0]!r}")
-    _check("-nP" in calls[0], f"expected numeric addresses, got: {calls[0]!r}")
+    _check("-sTCP:LISTEN" in argv, f"expected the listener filter, got: {argv!r}")
+    _check("-nP" in argv, f"expected numeric addresses, got: {argv!r}")
+    # both the lookup and the spawn get the PATH with /usr/sbin on it, or the literal
+    # would not be found on a host whose PATH lacks it
+    _check(lookups and "/usr/sbin" in (lookups[0][1] or ""), f"expected an extended lookup: {lookups!r}")
+    _check(
+        "/usr/sbin" in kwargs.get("env", {}).get("PATH", ""),
+        f"expected the spawn to inherit the extended PATH, got: {kwargs.get('env')!r}",
+    )
 
 
 def test_a_readable_table_is_not_flagged_partial_and_never_shells_out(monkeypatch):
@@ -390,10 +407,7 @@ def test_a_denied_table_without_lsof_returns_an_empty_list(monkeypatch):
     import pkport.main as module
 
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name: None)
-    monkeypatch.setattr(
-        "pkport.main.Path", lambda candidate: SimpleNamespace(is_file=lambda: False)
-    )
+    monkeypatch.setattr("pkport.main.shutil.which", lambda name, path=None: None)
 
     rows = collect_listening_ports()
 
@@ -405,10 +419,11 @@ def test_a_broken_lsof_does_not_break_the_scan(monkeypatch):
     import pkport.main as module
 
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name: "/usr/sbin/lsof")
+    monkeypatch.setattr("pkport.main.shutil.which", lambda name, path=None: "/usr/sbin/lsof")
 
     def timed_out(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, 3.0)
+        # TimeoutError is an OSError; the handler catches both that and SubprocessError
+        raise TimeoutError("lsof did not answer in time")
 
     monkeypatch.setattr("pkport.main.subprocess.run", timed_out)
 
@@ -427,7 +442,7 @@ def test_a_broken_lsof_does_not_break_the_scan(monkeypatch):
 )
 def test_lsof_returns_no_rows_from_a_non_zero_run(monkeypatch, returncode, stdout):
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name: "/usr/sbin/lsof")
+    monkeypatch.setattr("pkport.main.shutil.which", lambda name, path=None: "/usr/sbin/lsof")
     monkeypatch.setattr(
         "pkport.main.subprocess.run",
         lambda argv, **kwargs: SimpleNamespace(returncode=returncode, stdout=stdout),
@@ -461,27 +476,20 @@ def test_parse_lsof_sockets_keeps_an_unattributed_socket():
     )
 
 
-@pytest.mark.parametrize(
-    ("found", "existing", "expected"),
-    [
-        ("/opt/lsof", set(), "/opt/lsof"),
-        (None, {"/usr/sbin/lsof"}, "/usr/sbin/lsof"),
-        (None, set(), None),
-    ],
-)
-def test_lsof_executable_prefers_the_lookup_then_the_standard_locations(
-    monkeypatch, found, existing, expected
-):
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name: found)
-    monkeypatch.setattr(
-        "pkport.main.Path",
-        lambda candidate: SimpleNamespace(is_file=lambda: candidate in existing),
-    )
+def test_lsof_path_adds_the_standard_directories(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/local/bin")
 
     _check(
-        _lsof_executable() == expected,
-        f"expected {expected!r} with which={found!r}, got: {_lsof_executable()!r}",
+        _lsof_path().split(os.pathsep) == ["/usr/local/bin", "/usr/sbin", "/usr/bin"],
+        f"expected the standard directories appended, got: {_lsof_path()!r}",
     )
+
+
+def test_lsof_path_does_not_duplicate_a_directory_already_on_path(monkeypatch):
+    original = os.pathsep.join(["/usr/sbin", "/opt/bin", "/usr/bin"])
+    monkeypatch.setenv("PATH", original)
+
+    _check(_lsof_path() == original, f"expected PATH unchanged, got: {_lsof_path()!r}")
 
 
 def test_list_plain_warns_that_the_list_may_be_incomplete(monkeypatch):

@@ -334,3 +334,10 @@
   column widths do not move. Sanitised at the render boundary rather than at ingestion, which
   keeps `--json` faithful: `json.dumps` escapes the bytes and a script still reads the true
   name. 211 -> 217 tests; the fixtures include an OSC 52 clipboard write and a title set.
+- Codacy flagged two new issues on the PR: the lsof spawn passed a resolved path as `argv[0]`,
+  which its rule reads as a non-static command, and a test fixture raised
+  `subprocess.TimeoutExpired`. The spawn now passes the literal `lsof` and resolves it on a
+  PATH extended with `/usr/sbin` and `/usr/bin` — for the `shutil.which` lookup and the
+  child's env alike — so the fallback still finds lsof without a variable argv; the test
+  raises `TimeoutError`, an OSError the handler already catches. 217 -> 216 tests (three
+  parametrised cases became two).
