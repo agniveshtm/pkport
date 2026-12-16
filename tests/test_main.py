@@ -1,5 +1,6 @@
 import io
 import json
+import os
 # only to name TimeoutExpired; no process is ever started here
 import subprocess  # nosec B404
 import socket
@@ -33,6 +34,7 @@ from pkport.main import (
     ProcCache,
     _sample_cpu,
     _version,
+    PARTIAL_SCAN_NOTE,
     annotate_containers,
     apply_cpu_update,
     docker_containers,
@@ -45,6 +47,8 @@ from pkport.main import (
     interactive_tui,
     _install_refresh,
     _belongs_to_project,
+    _lsof_path,
+    _parse_lsof_sockets,
     _port_is_listening,
     _matches_query,
     _search_box_tokens,
@@ -62,6 +66,7 @@ from pkport.main import (
     scan_ports,
     select_row,
     sort_rows,
+    system_warning,
     validate_port,
     wait_for_port,
 )
@@ -82,6 +87,16 @@ def _reset_container_cache():
     module._CONTAINER_CACHE = None
     yield
     module._CONTAINER_CACHE = None
+
+
+@pytest.fixture(autouse=True)
+def _reset_scan_partial():
+    """Whether the socket table was refused is process-wide too, and set by every scan."""
+    import pkport.main as module
+
+    module._LAST_SCAN_PARTIAL = False
+    yield
+    module._LAST_SCAN_PARTIAL = False
 
 
 def _conn(port, pid, status=None):
@@ -312,6 +327,232 @@ def test_collect_listening_ports_handles_exe_access_denied(monkeypatch):
     _check(rows[0].paths == set(), "expected empty paths")
 
 
+def _table_refused(kind="tcp"):
+    """The macOS shape: psutil raises instead of returning a partial table."""
+    raise psutil.AccessDenied(pid=1)
+
+
+def _lsof_output(*lines: str) -> SimpleNamespace:
+    return SimpleNamespace(returncode=0, stdout="".join(f"{line}\n" for line in lines))
+
+
+def test_collect_listening_ports_falls_back_to_lsof_when_the_table_is_denied(monkeypatch):
+    import pkport.main as module
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return _lsof_output("p123", "n*:3000", "p456", "n[::1]:8080")
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
+    monkeypatch.setattr("pkport.main.subprocess.run", fake_run)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+
+    rows = collect_listening_ports()
+
+    _check(
+        [row.port for row in rows] == [3000, 8080],
+        f"expected the lsof ports, got: {[row.port for row in rows]!r}",
+    )
+    _check(rows[0].pids == {123}, f"expected pid 123 on 3000, got: {rows[0].pids!r}")
+    _check(rows[1].pids == {456}, f"expected pid 456 on 8080, got: {rows[1].pids!r}")
+    _check(
+        rows[0].names == {"proc-123"},
+        f"expected the name read through psutil, got: {rows[0].names!r}",
+    )
+    _check(module._LAST_SCAN_PARTIAL is True, "expected a refused table to flag the scan")
+    _check(len(calls) == 1, f"expected exactly one lsof call, got: {calls!r}")
+    argv, kwargs = calls[0]
+    # the command word is a literal, so a scanner can follow it and the spawn cannot be
+    # steered by anything that got into the resolved path
+    _check(argv[0] == "lsof", f"expected a literal argv[0], got: {argv!r}")
+    # without -sTCP:LISTEN every established connection would arrive as a row
+    _check("-sTCP:LISTEN" in argv, f"expected the listener filter, got: {argv!r}")
+    _check("-nP" in argv, f"expected numeric addresses, got: {argv!r}")
+    # the child gets a PATH with /usr/sbin on it, or a literal name cannot be found on a
+    # host whose own PATH lacks it
+    _check(
+        "/usr/sbin" in kwargs.get("env", {}).get("PATH", ""),
+        f"expected the spawn to inherit the extended PATH, got: {kwargs.get('env')!r}",
+    )
+
+
+def test_a_readable_table_is_not_flagged_partial_and_never_shells_out(monkeypatch):
+    import pkport.main as module
+
+    module._LAST_SCAN_PARTIAL = True  # left over from an earlier refusal; the scan clears it
+    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": [_conn(8080, 123)])
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("lsof must not run when the socket table reads")
+
+    monkeypatch.setattr("pkport.main.subprocess.run", refuse)
+
+    rows = collect_listening_ports()
+
+    _check([row.port for row in rows] == [8080], f"expected the psutil row, got: {rows!r}")
+    _check(module._LAST_SCAN_PARTIAL is False, "a readable table must clear the partial flag")
+
+
+def test_a_denied_table_without_lsof_returns_an_empty_list(monkeypatch):
+    import pkport.main as module
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError("lsof")
+
+    monkeypatch.setattr("pkport.main.subprocess.run", missing)
+
+    rows = collect_listening_ports()
+
+    _check(rows == [], f"expected no rows, got: {rows!r}")
+    _check(module._LAST_SCAN_PARTIAL is True, "expected the scan to stay flagged partial")
+
+
+def test_a_broken_lsof_does_not_break_the_scan(monkeypatch):
+    import pkport.main as module
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
+
+    def timed_out(argv, **kwargs):
+        # TimeoutError is an OSError; the handler catches both that and SubprocessError
+        raise TimeoutError("lsof did not answer in time")
+
+    monkeypatch.setattr("pkport.main.subprocess.run", timed_out)
+
+    rows = collect_listening_ports()
+
+    _check(rows == [], f"expected no rows, got: {rows!r}")
+    _check(module._LAST_SCAN_PARTIAL is True, "a timed-out fallback is still a partial scan")
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout"),
+    [
+        (1, ""),  # "no matching file": an answer, and an empty one
+        (2, "p123\nn*:3000\n"),  # lsof's own error: never parsed
+    ],
+)
+def test_lsof_returns_no_rows_from_a_non_zero_run(monkeypatch, returncode, stdout):
+    monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
+    monkeypatch.setattr(
+        "pkport.main.subprocess.run",
+        lambda argv, **kwargs: SimpleNamespace(returncode=returncode, stdout=stdout),
+    )
+
+    rows = collect_listening_ports()
+
+    _check(rows == [], f"expected no rows for exit {returncode}, got: {rows!r}")
+
+
+def test_parse_lsof_sockets_reads_every_address_form():
+    stdout = "p123\nn*:8080\nn[::1]:443\nn127.0.0.1:3000\n"
+
+    sockets = _parse_lsof_sockets(stdout)
+
+    _check(
+        sockets == [(8080, 123), (443, 123), (3000, 123)],
+        f"expected all three addresses against pid 123, got: {sockets!r}",
+    )
+
+
+def test_parse_lsof_sockets_keeps_an_unattributed_socket():
+    # a socket with no `p` block belongs to no process; anything not p or n is ignored
+    stdout = "n*:9\ncnode\np42\nn*:1\nfx\n"
+
+    sockets = _parse_lsof_sockets(stdout)
+
+    _check(
+        sockets == [(9, None), (1, 42)],
+        f"expected an unattributed socket then an attributed one, got: {sockets!r}",
+    )
+
+
+def test_lsof_path_adds_the_standard_directories(monkeypatch):
+    monkeypatch.setenv("PATH", "/usr/local/bin")
+
+    _check(
+        _lsof_path().split(os.pathsep) == ["/usr/local/bin", "/usr/sbin", "/usr/bin"],
+        f"expected the standard directories appended, got: {_lsof_path()!r}",
+    )
+
+
+def test_lsof_path_does_not_duplicate_a_directory_already_on_path(monkeypatch):
+    original = os.pathsep.join(["/usr/sbin", "/opt/bin", "/usr/bin"])
+    monkeypatch.setenv("PATH", original)
+
+    _check(_lsof_path() == original, f"expected PATH unchanged, got: {_lsof_path()!r}")
+
+
+def test_list_plain_warns_that_the_list_may_be_incomplete(monkeypatch):
+    import pkport.main as module
+
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **kwargs: [])
+    monkeypatch.setattr(module, "_LAST_SCAN_PARTIAL", True)
+    lines = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+
+    list_plain()
+
+    _check(
+        any(PARTIAL_SCAN_NOTE in line for line in lines),
+        f"expected the partial-list warning, got: {lines!r}",
+    )
+    _check(
+        not any("No TCP ports are being listened on" in line for line in lines),
+        f"a refused table is not the same as an idle machine, got: {lines!r}",
+    )
+
+
+def test_list_plain_keeps_the_json_document_parseable(monkeypatch, capsys):
+    import pkport.main as module
+
+    rows = [PortRow(port=8080, pids={123}, names={"python"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **kwargs: rows)
+    monkeypatch.setattr(module, "_LAST_SCAN_PARTIAL", True)
+
+    list_plain(as_json=True)
+
+    captured = capsys.readouterr()
+    _check(json.loads(captured.out) == [row_payload(rows[0])], f"stdout must stay JSON: {captured.out!r}")
+    _check(PARTIAL_SCAN_NOTE in captured.err, f"expected the warning on stderr, got: {captured.err!r}")
+
+
+def test_list_plain_says_nothing_extra_when_the_table_reads(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={"python"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **kwargs: rows)
+    lines = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+
+    list_plain()
+
+    _check(
+        not any(PARTIAL_SCAN_NOTE in line for line in lines),
+        f"expected no warning when the table reads, got: {lines!r}",
+    )
+
+
+@pytest.mark.parametrize(("partial", "expected"), [(True, True), (False, False)])
+def test_the_picker_header_flags_a_partial_scan(monkeypatch, partial, expected):
+    import pkport.main as module
+
+    monkeypatch.setattr(module, "_LAST_SCAN_PARTIAL", partial)
+    rows = [PortRow(port=8080, pids={123}, names={"python"}, users={"agniv"}, cpu=0.0)]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows)
+
+    _check(isinstance(choices[0], questionary.Separator), "expected the header to be first")
+    header = _title(choices[0])
+    _check(
+        ("partial list" in header) is expected,
+        f"expected partial={partial} to {'add' if expected else 'leave out'} the header "
+        f"warning, got: {header!r}",
+    )
+
+
 def test_format_row_hides_paths_by_default():
     row = PortRow(port=8828, pids={29272}, names={"Code.exe"}, paths={"C:\\Code.exe"})
 
@@ -377,6 +618,82 @@ def test_format_row_renders_zero_cpu_as_zero():
 
     _check("0.0%" in line, f"expected an explicit 0.0%, got: {line!r}")
     _check("?" not in line, f"0.0 CPU is known, not unknown, got: {line!r}")
+
+
+# A clipboard write and a title set - the two effects a hostile process name aims for.
+OSC = "\x1b]52;c;Zm9v\x07"
+
+
+def test_format_row_strips_control_characters_from_every_field():
+    row = PortRow(
+        port=8080,
+        pids={123},
+        names={f"node{OSC}"},
+        users={"agniv\x1b[31m"},
+        paths={"/srv/\x1b[2Jrun"},
+        containers={f"web{OSC}"},
+        cpu=0.0,
+    )
+
+    line = format_row(row, show_paths=True)
+
+    _check("\x1b" not in line and "\x07" not in line, f"control bytes reached the row: {line!r}")
+    _check("node" in line and "web" in line, f"expected the names to survive: {line!r}")
+    _check("/srv/" in line, f"expected the path to survive: {line!r}")
+
+
+def test_a_control_character_costs_exactly_one_column():
+    dirty = PortRow(port=8080, pids={1}, names={"ab\x1bcd"}, users={"u"}, cpu=0.0)
+    clean = PortRow(port=8080, pids={1}, names={"ab?cd"}, users={"u"}, cpu=0.0)
+
+    _check(
+        format_row(dirty) == format_row(clean),
+        f"a replaced byte must hold its column: {format_row(dirty)!r} vs {format_row(clean)!r}",
+    )
+
+
+def test_system_warning_strips_control_characters():
+    row = PortRow(port=8080, pids={4}, names={"systemd", f"evil{OSC}"})
+
+    warning = system_warning(row)
+
+    _check("\x1b" not in warning and "\x07" not in warning, f"control bytes reached it: {warning!r}")
+    _check("systemd" in warning, f"expected the system name to survive: {warning!r}")
+
+
+def test_kill_row_message_strips_control_characters(monkeypatch):
+    row = PortRow(port=8080, pids={123}, names={f"node{OSC}"})
+    proc = _FakeProcess(123)
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([proc], []))
+
+    result = kill_row(row)
+
+    _check("Killed" in result.message, f"expected a kill message, got: {result.message!r}")
+    _check("\x1b" not in result.message, f"control bytes reached the message: {result.message!r}")
+
+
+def test_the_picker_shows_the_sanitised_name(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={f"node{OSC}"}, users={"agniv"}, cpu=0.0)]
+
+    _, choices = _drive_select_row(monkeypatch, "q", rows)
+
+    titles = [_title(choice) for choice in _rows_of(choices)]
+    _check(titles, "expected a row choice")
+    _check(
+        all("\x1b" not in title for title in titles),
+        f"control bytes reached the picker: {titles!r}",
+    )
+
+
+def test_json_keeps_the_raw_name():
+    """Only the terminal is escaped for: `--json` is not a terminal."""
+    row = PortRow(port=8080, pids={123}, names={f"node{OSC}"})
+
+    _check(
+        row_payload(row)["names"] == [f"node{OSC}"],
+        f"expected the raw name in the payload, got: {row_payload(row)['names']!r}",
+    )
 
 
 def test_is_system_process_low_pid_is_system_on_windows(monkeypatch):

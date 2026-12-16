@@ -14,7 +14,7 @@ src/pkport/
 
 | File | Responsibility |
 |---|---|
-| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan; `scan_ports()` + `annotate_containers()` container annotation; `project_root()` / `in_project()` project filter; `_matches_query()` typed filter; `sort_rows()` ordering; `wait_for_port()` / `_port_is_listening()` polling; `row_payload()` JSON payload; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
+| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan over `_listening_sockets()` (socket table, or `lsof` when it is refused); `scan_ports()` + `annotate_containers()` container annotation; `project_root()` / `in_project()` project filter; `_matches_query()` typed filter; `sort_rows()` ordering; `wait_for_port()` / `_port_is_listening()` polling; `row_payload()` JSON payload; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
 | `src/pkport/ui.py` | `LOGO` banner, `HINT` key help, `STYLE` questionary theme, `print_banner()`, `print_cancelled()` |
 | `tests/test_main.py` | Unit + CLI + headless-TUI tests; `psutil` is always mocked |
 | `pkport.spec` | PyInstaller one-file build (`upx=False`) |
@@ -52,7 +52,10 @@ and can never fail the scan.
 
 ```mermaid
 flowchart TD
-    conns["psutil.net_connections(kind='tcp')"] --> listen["filter status == CONN_LISTEN"]
+    conns["psutil.net_connections(kind='tcp')"] --> denied{"AccessDenied?"}
+    denied -->|no| listen["filter status == CONN_LISTEN"]
+    denied -->|yes| lsof["lsof -nP -iTCP -sTCP:LISTEN -F pn, and flag the scan partial"]
+    lsof --> listen
     listen --> group["group by laddr.port into PortRow"]
     group --> procs["one psutil.Process per PID, from a ProcCache kept across scans"]
     procs --> cpu["CPU pass: prime unseen PIDs, sleep only if any were primed, then sample"]
@@ -98,7 +101,7 @@ sequenceDiagram
     participant P as psutil
 
     U->>T: pkport
-    T->>P: net_connections + name/exe/username/cpu_percent
+    T->>P: net_connections (or lsof, if refused) + name/exe/username/cpu_percent
     P-->>T: PortRow list
     T->>S: choices = header + rows + hint
     U->>S: Enter on a row
@@ -297,11 +300,15 @@ because on Unix even PID 1 can be an ordinary process in a container.
 
 ## Cross-platform notes
 
-- `psutil.net_connections`, `Process.name/exe/username/cpu_percent` are the only
-  OS-touching calls; everything above them is platform-neutral.
+- `psutil.net_connections`, `Process.name/exe/username/cpu_percent` and a `lsof` fallback
+  are the only OS-touching calls; everything above them is platform-neutral.
 - `AccessDenied` is routine, not exceptional — system processes deny `username()` and
   `exe()`, and refuse `terminate()`. Every read goes through `_safe_attr()`, which
-  returns `None` so the caller can fall back to `?`.
+  returns `None` so the caller can fall back to `?`. macOS refuses the socket table itself
+  to a non-root user unless every connection is root-owned, so `_listening_sockets()` falls
+  back to `lsof` and sets `_LAST_SCAN_PARTIAL`, which the table warning and the picker header
+  report. That scan is a **partial** view by construction; `_port_is_listening()` answers the
+  narrower question separately by probing the port.
 - CPU sampling cost is OS- and machine-dependent: `cpu_times()` is microseconds on a bare
   Linux box and can be ~10ms per process on a Windows machine with EDR hooking
   `OpenProcess`.

@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import socket
 # bandit flags any subprocess import; the one call below has a fixed argv and no shell
@@ -232,6 +233,11 @@ DOCKER_CACHE_TTL = 10.0
 # A wedged daemon must not stall a scan, so the query is abandoned rather than awaited.
 DOCKER_QUERY_TIMEOUT = 2.0
 
+# lsof walks every process' file table, so on a loaded machine it is the slowest thing in
+# a scan. It only runs where the socket table is refused, where the alternative is no list
+# at all, but it still must not hang the picker's refresh tick.
+LSOF_QUERY_TIMEOUT = 3.0
+
 
 def _low_pid_is_system(pid: int) -> bool:
     """The low-PID heuristic is Windows-specific; elsewhere rely on the name list."""
@@ -442,25 +448,133 @@ def _sample_cpu(cache: ProcCache) -> dict[int, float]:
         return samples
 
 
+# Whether the last scan had to work around a refused socket table, i.e. whether its rows
+# are everything this machine listens on or only what this user is allowed to see. Written
+# by the scan and read by both front ends: it describes the environment, not any one row,
+# so it has nowhere to live on a row.
+_LAST_SCAN_PARTIAL = False
+
+PARTIAL_SCAN_NOTE = (
+    "The socket table is restricted to elevated permissions, so this list may be incomplete."
+)
+
+
+def _empty_scan_message() -> str:
+    """Nothing came back, which is not the same fact as nothing being listened on."""
+    if _LAST_SCAN_PARTIAL:
+        return "The socket table was refused, and lsof saw no listener this user can access."
+    return "No TCP ports are being listened on."
+
+
+def _psutil_listening_sockets() -> list[tuple[int, int | None]]:
+    """(port, pid) for every listening TCP socket, as the kernel reports it."""
+    sockets: list[tuple[int, int | None]] = []
+    for conn in psutil.net_connections(kind="tcp"):
+        if conn.status != psutil.CONN_LISTEN:
+            continue
+        port = getattr(conn.laddr, "port", None)
+        if port is None:
+            continue
+        sockets.append((port, conn.pid))
+    return sockets
+
+
+def _lsof_path() -> str:
+    """The PATH to run lsof on: the caller's, plus the directories macOS keeps it in.
+
+    lsof lives in /usr/sbin, which the default PATH has but the one a virtualenv or a
+    service manager hands us may not. The argv keeps the name a literal — no variable
+    command word for a scanner to lose track of — so the child gets a PATH carrying those
+    directories, and the spawn's own lookup is what finds the binary.
+    """
+    path = os.environ.get("PATH", "")
+    entries = path.split(os.pathsep) if path else []
+    extra = [directory for directory in ("/usr/sbin", "/usr/bin") if directory not in entries]
+    return os.pathsep.join(entries + extra)
+
+
+def _parse_lsof_sockets(stdout: str) -> list[tuple[int, int | None]]:
+    """(port, pid) pairs from `lsof -F pn` field output.
+
+    With `-F`, lsof prints one field per line behind a leading letter: `p<pid>` opens a
+    process block and every `n<address>` after it is one of that process' files. An address
+    is `host:port` — `*:8080`, `127.0.0.1:3000`, `[::1]:443` — so only the tail is read,
+    and `-nP` guarantees it is numeric. A socket that belongs to no process has no `p`
+    block and keeps pid None, exactly as psutil reports it.
+    """
+    sockets: list[tuple[int, int | None]] = []
+    pid: int | None = None
+    for line in stdout.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == "p":
+            try:
+                pid = int(value)
+            except ValueError:
+                pid = None
+        elif tag == "n":
+            try:
+                sockets.append((int(value.rpartition(":")[2]), pid))
+            except ValueError:
+                continue
+    return sockets
+
+
+def _lsof_listening_sockets() -> list[tuple[int, int | None]]:
+    """The same (port, pid) pairs, for a platform that refuses the socket table.
+
+    The name is resolved once, by the spawn itself: there is no separate lookup whose
+    answer a second one could disagree with. A host without lsof fails as
+    FileNotFoundError, an OSError that lands in the same silence as every other failure.
+    """
+    try:
+        completed = subprocess.run(  # nosec B603 B607
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
+            capture_output=True,
+            text=True,
+            timeout=LSOF_QUERY_TIMEOUT,
+            check=False,
+            env={**os.environ, "PATH": _lsof_path()},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    # lsof exits 1 to mean "matched nothing", which is an answer; 2 and up are its errors
+    if completed.returncode not in (0, 1):
+        return []
+    return _parse_lsof_sockets(completed.stdout)
+
+
+def _listening_sockets() -> tuple[list[tuple[int, int | None]], bool]:
+    """Every listening TCP socket as (port, pid), plus whether that view is incomplete.
+
+    The psutil table is the whole truth and costs one call. macOS refuses it to an
+    unprivileged process unless every connection is root-owned — psutil raises rather than
+    degrading, as `_port_is_listening()` already works around — and there lsof still
+    answers with the connections that user may see. Those are also the only ones they
+    could kill, so the partial list is the actionable one, not a broken one.
+    """
+    try:
+        return _psutil_listening_sockets(), False
+    except psutil.AccessDenied:
+        return _lsof_listening_sockets(), True
+
+
 def collect_listening_ports(
     collect_paths: bool = False, cache: ProcCache | None = None
 ) -> list[PortRow]:
+    global _LAST_SCAN_PARTIAL
     cache = cache if cache is not None else ProcCache()
     with cache.lock:
+        sockets, partial = _listening_sockets()
+        _LAST_SCAN_PARTIAL = partial
         rows: dict[int, PortRow] = {}
         seen: set[int] = set()
-        for conn in psutil.net_connections(kind="tcp"):
-            if conn.status != psutil.CONN_LISTEN:
-                continue
-            port = getattr(conn.laddr, "port", None)
-            if port is None:
-                continue
+        for port, pid in sockets:
             row = rows.setdefault(port, PortRow(port=port))
-            if conn.pid is None:
+            if pid is None:
                 continue
-            row.pids.add(conn.pid)
-            seen.add(conn.pid)
-            proc = cache.get(conn.pid)
+            row.pids.add(pid)
+            seen.add(pid)
+            proc = cache.get(pid)
             if proc is None:
                 continue
             name = _safe_attr(proc.name)
@@ -648,7 +762,7 @@ def kill_row(row: Row) -> KillResult:
         alive = []
     stalled = len(alive)
 
-    names = ", ".join(sorted(row.names))
+    names = _printable(", ".join(sorted(row.names)))
     if killed:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
         if alive:
@@ -688,7 +802,7 @@ def is_protected_process(proc: psutil.Process) -> bool:
 
 
 def system_warning(row: Row) -> str:
-    names = ", ".join(sorted(row.names)) or "an unknown system process"
+    names = _printable(", ".join(sorted(row.names))) or "an unknown system process"
     return (
         f"⚠️  {ports_label(row)} is held by a system-level process ({names}). "
         "Killing it may crash or destabilize the operating system."
@@ -730,18 +844,30 @@ def _ports_cell(row: Row, width: int) -> str:
     return text[: width - 1] + "…"
 
 
+def _printable(text: str) -> str:
+    """Text fit for a terminal: every non-printable character becomes `?`.
+
+    Process names, owners, paths and container names are chosen by the other side — a local
+    process picks its own name — and a terminal emulator executes the escape sequences it is
+    handed, so a row is sanitised on the way out rather than trusted. One character for one,
+    so a name that carried control bytes still occupies the width its column was sized for.
+    The model keeps the raw value: `--json` is not a terminal, and `json.dumps` escapes it.
+    """
+    return "".join(ch if ch.isprintable() else "?" for ch in text)
+
+
 def _cells(row: Row, show_paths: bool) -> list[str]:
     pids = ", ".join(map(str, sorted(row.pids))) or "-"
-    users = ", ".join(sorted(row.users)) or "?"
-    names = ", ".join(sorted(row.names)) or "?"
-    containers = ", ".join(sorted(row.containers))
+    users = _printable(", ".join(sorted(row.users))) or "?"
+    names = _printable(", ".join(sorted(row.names))) or "?"
+    containers = _printable(", ".join(sorted(row.containers)))
     label = f"{names} ({containers})" if containers else names
     name_cell = f"{label} ⚠" if is_system_process(row) else label
     cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
     ports_width = _columns(show_paths, isinstance(row, ProcessRow))[0][1]
     cells = [_ports_cell(row, ports_width), pids, name_cell, users, cpu]
     if show_paths:
-        cells.append(", ".join(sorted(row.paths)) or "?")
+        cells.append(_printable(", ".join(sorted(row.paths))) or "?")
     return cells
 
 
@@ -889,6 +1015,8 @@ def select_row(
                 text += "   [project]"
         if state["stale"]:
             text += "   ⚠ auto-refresh stopped, press r"
+        if _LAST_SCAN_PARTIAL:
+            text += "   ⚠ partial list, socket table denied"
         return text
 
     def label_for(row: Row) -> str:
@@ -1274,7 +1402,7 @@ def interactive_tui(
     while True:
         rows = scan_ports(collect_paths=show_paths, cache=cache)
         if not rows:
-            click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
+            click.echo(click.style(_empty_scan_message(), fg="yellow"))
             return
         if not any(row.pids for row in rows):
             # a picker with no selectable choice makes questionary raise on 'pointed_at'
@@ -1353,11 +1481,14 @@ def list_plain(
     sort: str = "port",
 ) -> None:
     rows = scan_ports(collect_paths=show_paths)
+    if _LAST_SCAN_PARTIAL:
+        # before the table, and on stderr when stdout is a JSON document
+        click.echo(click.style(PARTIAL_SCAN_NOTE, fg="yellow"), err=as_json)
     if not rows:
         if as_json:
             click.echo("[]")
         else:
-            click.echo(click.style("No TCP ports are being listened on.", fg="yellow"))
+            click.echo(click.style(_empty_scan_message(), fg="yellow"))
         return
     note = ""
     if project is not None:

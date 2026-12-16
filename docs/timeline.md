@@ -296,3 +296,56 @@
 - Noted while fixing it, not fixed here: `collect_listening_ports()` calls
   `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
   `AccessDenied` on an unprivileged macOS host. 195 tests.
+
+## 2026-12-14
+
+- Released v0.6.0: tag on the bump commit, `release` and `test` both green, wheel, sdist and
+  `pkport.exe` published.
+- Implemented #47, the latent bug noted above. The scan tries the socket table first and, when
+  it is refused, reads `(port, pid)` pairs out of `lsof -nP -iTCP -sTCP:LISTEN -F pn`; name,
+  path, user and cpu stay `psutil.Process` reads, so rows are shaped identically either way.
+  Chose the fallback over an empty list with a warning because the connections lsof shows are
+  also the only ones an unprivileged user could kill.
+- The refusal is reported rather than hidden: `_LAST_SCAN_PARTIAL` drives a warning above the
+  plain table, a `⚠ partial list` in the picker header, and stderr under `--json` so stdout
+  stays a document. Empty-and-refused gets its own sentence, since "No TCP ports are being
+  listened on" would be false. lsof exit 1 ("matched nothing") counts as an answer; 2 and up do
+  not. 195 -> 211 tests, covering the fallback, a missing or wedged lsof, a non-zero exit, the
+  field parser's address forms, and both front ends' notes.
+- Verified end to end through the real CLI with `net_connections` forced to raise: `-l` renders
+  the lsof rows, `--json` emits a parseable array with the warning on stderr, and a refused
+  table with nothing to show prints the two honest lines instead of a traceback. Not verified on
+  macOS itself - the tests mock the refusal, so psutil's real trigger condition and lsof's real
+  output are still an open item on #47.
+
+## 2026-12-16
+
+- Implemented #49, from the audit of v0.6.0: `actions/checkout@v4` was the last action in
+  either workflow still resolved through a floating tag, at four sites (`release.yml:15, 32,
+  64`, `test.yml:18`), two of which run in a job holding `contents: write` that then publishes
+  the release. All four are now pinned to `11d5960a326750d5838078e36cf38b85af677262`, which is
+  what `v4` resolved to at the time (v4.4.0) — the pipeline behaves as before, and the tag can
+  no longer move under it. Every `uses:` in both workflows is now a 40-character SHA.
+- Implemented #50, the other half of the v0.5.0 audit lead that the new audit confirmed:
+  process names, owners, executable paths and container names reached the terminal raw, and a
+  local process picks its own name. `_printable()` replaces every non-printable character with
+  `?` at the three builders that print a row — `_cells()` (table and picker),
+  `system_warning()` and the names in `kill_row()`'s message — one character for one, so the
+  column widths do not move. Sanitised at the render boundary rather than at ingestion, which
+  keeps `--json` faithful: `json.dumps` escapes the bytes and a script still reads the true
+  name. 211 -> 217 tests; the fixtures include an OSC 52 clipboard write and a title set.
+- Codacy flagged two new issues on the PR: the lsof spawn passed a resolved path as `argv[0]`,
+  which its rule reads as a non-static command, and a test fixture raised
+  `subprocess.TimeoutExpired`. The spawn now passes the literal `lsof` on a PATH extended with
+  `/usr/sbin` and `/usr/bin`, so the fallback still finds lsof without a variable argv; the
+  test raises `TimeoutError`, an OSError the handler already catches. 217 -> 216 tests (three
+  parametrised cases became two).
+- CodeAnt called the result a critical hole: a bare `lsof` is resolved again after the
+  `shutil.which` check, so a writable PATH directory could swap the binary in between. The
+  mechanism is real and the severity is not — planting a file there needs write access to a
+  PATH directory, which for another user means a world-writable directory on the victim's
+  PATH, and for the same user is no boundary at all; every program invoking a command by name
+  works this way, and `_query_docker()` already did. Taken anyway, because it is a deletion:
+  the `shutil.which` gate is gone and the spawn's own lookup is the only resolution, so there
+  is no check whose answer could disagree with what runs. A host without lsof now fails as a
+  `FileNotFoundError` in the same silence.

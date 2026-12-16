@@ -509,3 +509,90 @@ as free, because the probe binds loopback.
 This also implies a latent bug outside `--wait`: `collect_listening_ports()` calls
 `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
 `AccessDenied` on an unprivileged macOS host. No CI job exercises that path for real.
+
+## 2026-12-14 — A refused socket table falls back to lsof, and the list says it is partial
+
+The latent bug above is fixed rather than latent, in #47. The guard `_port_is_listening()` got
+was never the whole answer for the listing, because there the port is not known: "is 8000
+listening" can be asked without the table, "what is listening" cannot.
+
+**Three options, and why lsof won.** Warn and print an empty table: cheap, but "no listeners"
+becomes a lie and the tool looks broken on the one platform where it isn't. Warn and exit
+non-zero: honest, but it breaks any script that treats `-l` as list-or-fail, and the user is
+still left without an answer. Fall back to `lsof -nP -iTCP -sTCP:LISTEN`: returns the
+connections that user may see — which is also the set they can kill, since terminating a
+root-owned listener wants the same privilege that reading the table wanted. So the partial list
+is the actionable one here, not a degraded one.
+
+**Only (port, pid) comes from lsof.** Name, path, user and cpu stay `psutil.Process` reads,
+exactly as before, so the two sources cannot disagree about a row's shape and `ProcCache` still
+works unchanged. `-F pn` asks for nothing else: the address tail is the port, `-nP` keeps it
+numeric, and the command field is deliberately not requested because it is the only one that
+could carry bytes no locale decode agrees on.
+
+**The fallback is announced, not silent.** The refusal is a property of the environment, not of
+any row, so it is `_LAST_SCAN_PARTIAL` rather than a field on `PortRow`: a warning above the
+plain table, a `⚠ partial list` in the picker header beside the existing `⚠ auto-refresh
+stopped`, and stderr under `--json` so stdout stays a document — the same split the project
+filter's fail-open already uses (`err=as_json`). An empty *and* refused scan also gets its own
+sentence, because "No TCP ports are being listened on" is false when the table was never
+readable.
+
+**lsof exits 1 when it matched nothing.** That is an answer, so 0 and 1 are parsed and 2+ is
+discarded. A timeout, a missing binary or an error status degrades to no rows rather than a
+traceback, the same silence the Docker query uses.
+
+**Cost.** lsof walks every process' file table, the slowest thing in a scan, and it now runs on
+every refresh tick of a picker that was refused. Accepted: the alternative is no list at all, and
+the tick is 2 s. `LSOF_QUERY_TIMEOUT` caps it at 3 s so a wedged lsof cannot hang the picker.
+
+**Not verified on macOS.** Every new test raises `AccessDenied` from a mocked
+`net_connections`, so what is proven is pkport's handling, not psutil's actual trigger condition
+or lsof's output on that platform. Reproducing on a real Mac remains open on #47.
+
+## 2026-12-16 — Every action is pinned by commit SHA, including the one that was not
+
+The v0.6.0 audit found the last floating reference in either workflow: `actions/checkout@v4`,
+at four sites (`release.yml:15`, `:32`, `:64`, `test.yml:18`). Its siblings were already pinned
+by 40-character SHA — `astral-sh/setup-uv` and `softprops/action-gh-release` — so this was an
+oversight rather than a policy, and the fix brings the odd one out in line.
+
+Pinned to `11d5960a326750d5838078e36cf38b85af677262`, the commit the `v4` tag resolved to when
+the pin was written (v4.4.0). Knowing the release by its version is what made that checkable:
+the pipeline behaves exactly as it did before, with the tag no longer able to move under it.
+
+The two jobs that make it matter are `build-package` and `build-exe`, which carry
+`permissions: contents: write` and publish the wheel, sdist and `.exe` through
+`softprops/action-gh-release`. Code from a moved tag would run there with that token and could
+replace the artifacts people install.
+
+What this does not fix, because it is a different reference: the `uv` release the SHA-pinned
+`setup-uv` action provisions is still chosen upstream at run time, since there is no `version:`
+input and no `[tool.uv] required-version` here (audit finding X-a6f9c62cb0, rated low — upstream
+`uv` already runs in those jobs by design). Nor do SHA pins maintain themselves: the version now
+lives in a bare SHA, matching the sibling pins, so moving it forward is a manual commit.
+
+## 2026-12-16 — Names are sanitised on the way to the terminal, not on the way in
+
+The v0.6.0 audit confirmed what the v0.5.0 audit had only noted: process names, owners,
+executable paths and container names reach the terminal unmodified, and a local process picks
+its own name. Escape bytes placed there are executed by the victim's emulator — the table, the
+picker rows, the kill-result message and the system-process warning all print the string, and
+on `-k PORT` the table is never drawn, so the kill message is the first place the name appears.
+
+One function, `_printable()`, replaces every non-printable character with `?`, and it is
+called at the three builders that print a row: `_cells()` (which feeds both the table and the
+picker), `system_warning()`, and the names in `kill_row()`'s message.
+
+**At the render boundary, not at ingestion.** Sanitising where the fields enter `PortRow`
+would have been one line per field and would have covered any echo site added later — the
+property that makes it tempting. It was rejected because it makes the model lossy.
+`row_payload()` is built from the model on the principle that real values stay distinguishable
+from markers (a process really can be named `?`), and `--json` is not a terminal: `json.dumps`
+escapes the bytes, so a consumer that wants the true name can still have it. Presentation
+escapes; the data does not.
+
+**One character for one**, rather than stripping. A name that carried an ESC still occupies
+the width its column was padded to, so a hostile name cannot pull the columns left of it
+inward — and `?` leaves a visible mark that something was there, where stripping would
+silently rewrite the name into one that reads as legitimate.

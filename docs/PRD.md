@@ -82,9 +82,13 @@ It ships as a Python package (`uv` / `pipx` / `pip`) and as a standalone Windows
 - Kills are confirmed before they happen (unless `-y`), and system-level processes are
   never terminated — including when a PID is recycled between scan and kill.
 - A blocked attribute (`AccessDenied`, `NoSuchProcess`) degrades to `?` or a warning
-  message, never a traceback and never a silently dropped row.
-- The same behaviour on Ubuntu, Windows, and macOS — the CI matrix runs the suite on all
-  three.
+  message, never a traceback and never a silently dropped row. A refused socket table is
+  the same principle one level up: the scan falls back to `lsof` and labels the result
+  partial instead of failing.
+- The same behaviour on Ubuntu and Windows, with one documented macOS difference: the
+  socket table there is root-only, so an unprivileged run lists what `lsof` may see and
+  says the list is incomplete. The CI matrix runs the suite on all three, but every
+  listing test mocks `psutil`, so a green macOS run proves nothing about this.
 - All four entry points work: bare `pkport` (TUI), `pkport -l`, `pkport -k PORT`,
   `pkport -k PORT -y`, plus the non-TTY fallback.
 - Installing via `uv tool`, `pipx`, `pip`, wheel, or the `.exe` yields a working
