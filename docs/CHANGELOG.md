@@ -7,6 +7,8 @@ and `pkport.exe`.
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-16
+
 ### Fixed
 
 - The scan no longer dies when the socket table is refused, which macOS does for an unprivileged
@@ -180,7 +182,8 @@ and `pkport.exe`.
   (PyInstaller, UPX disabled).
 - `README.md` with install paths for `uv tool`, `pipx`, `pip`, wheel, and `.exe`.
 
-[Unreleased]: https://github.com/agniveshtm/pkport/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/agniveshtm/pkport/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/agniveshtm/pkport/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/agniveshtm/pkport/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/agniveshtm/pkport/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/agniveshtm/pkport/compare/v0.3.0...v0.4.0
