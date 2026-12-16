@@ -509,3 +509,28 @@ as free, because the probe binds loopback.
 This also implies a latent bug outside `--wait`: `collect_listening_ports()` calls
 `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
 `AccessDenied` on an unprivileged macOS host. No CI job exercises that path for real.
+
+## 2026-12-16 — Names are sanitised on the way to the terminal, not on the way in
+
+The v0.6.0 audit confirmed what the v0.5.0 audit had only noted: process names, owners,
+executable paths and container names reach the terminal unmodified, and a local process picks
+its own name. Escape bytes placed there are executed by the victim's emulator — the table, the
+picker rows, the kill-result message and the system-process warning all print the string, and
+on `-k PORT` the table is never drawn, so the kill message is the first place the name appears.
+
+One function, `_printable()`, replaces every non-printable character with `?`, and it is
+called at the three builders that print a row: `_cells()` (which feeds both the table and the
+picker), `system_warning()`, and the names in `kill_row()`'s message.
+
+**At the render boundary, not at ingestion.** Sanitising where the fields enter `PortRow`
+would have been one line per field and would have covered any echo site added later — the
+property that makes it tempting. It was rejected because it makes the model lossy.
+`row_payload()` is built from the model on the principle that real values stay distinguishable
+from markers (a process really can be named `?`), and `--json` is not a terminal: `json.dumps`
+escapes the bytes, so a consumer that wants the true name can still have it. Presentation
+escapes; the data does not.
+
+**One character for one**, rather than stripping. A name that carried an ESC still occupies
+the width its column was padded to, so a hostile name cannot pull the columns left of it
+inward — and `?` leaves a visible mark that something was there, where stripping would
+silently rewrite the name into one that reads as legitimate.

@@ -296,3 +296,14 @@
 - Noted while fixing it, not fixed here: `collect_listening_ports()` calls
   `psutil.net_connections()` unguarded, so `pkport -l` and the picker should hit the same
   `AccessDenied` on an unprivileged macOS host. 195 tests.
+
+## 2026-12-16
+
+- Implemented #50, the other half of the v0.5.0 audit lead that the new audit confirmed:
+  process names, owners, executable paths and container names reached the terminal raw, and a
+  local process picks its own name. `_printable()` replaces every non-printable character with
+  `?` at the three builders that print a row — `_cells()` (table and picker),
+  `system_warning()` and the names in `kill_row()`'s message — one character for one, so the
+  column widths do not move. Sanitised at the render boundary rather than at ingestion, which
+  keeps `--json` faithful: `json.dumps` escapes the bytes and a script still reads the true
+  name. 195 -> 201 tests; the fixtures include an OSC 52 clipboard write and a title set.
