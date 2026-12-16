@@ -317,3 +317,12 @@
   table with nothing to show prints the two honest lines instead of a traceback. Not verified on
   macOS itself - the tests mock the refusal, so psutil's real trigger condition and lsof's real
   output are still an open item on #47.
+
+## 2026-12-16
+
+- Implemented #49, from the audit of v0.6.0: `actions/checkout@v4` was the last action in
+  either workflow still resolved through a floating tag, at four sites (`release.yml:15, 32,
+  64`, `test.yml:18`), two of which run in a job holding `contents: write` that then publishes
+  the release. All four are now pinned to `11d5960a326750d5838078e36cf38b85af677262`, which is
+  what `v4` resolved to at the time (v4.4.0) — the pipeline behaves as before, and the tag can
+  no longer move under it. Every `uses:` in both workflows is now a 40-character SHA.

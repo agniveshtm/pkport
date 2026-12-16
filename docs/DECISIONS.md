@@ -549,3 +549,25 @@ the tick is 2 s. `LSOF_QUERY_TIMEOUT` caps it at 3 s so a wedged lsof cannot han
 **Not verified on macOS.** Every new test raises `AccessDenied` from a mocked
 `net_connections`, so what is proven is pkport's handling, not psutil's actual trigger condition
 or lsof's output on that platform. Reproducing on a real Mac remains open on #47.
+
+## 2026-12-16 — Every action is pinned by commit SHA, including the one that was not
+
+The v0.6.0 audit found the last floating reference in either workflow: `actions/checkout@v4`,
+at four sites (`release.yml:15`, `:32`, `:64`, `test.yml:18`). Its siblings were already pinned
+by 40-character SHA — `astral-sh/setup-uv` and `softprops/action-gh-release` — so this was an
+oversight rather than a policy, and the fix brings the odd one out in line.
+
+Pinned to `11d5960a326750d5838078e36cf38b85af677262`, the commit the `v4` tag resolved to when
+the pin was written (v4.4.0). Knowing the release by its version is what made that checkable:
+the pipeline behaves exactly as it did before, with the tag no longer able to move under it.
+
+The two jobs that make it matter are `build-package` and `build-exe`, which carry
+`permissions: contents: write` and publish the wheel, sdist and `.exe` through
+`softprops/action-gh-release`. Code from a moved tag would run there with that token and could
+replace the artifacts people install.
+
+What this does not fix, because it is a different reference: the `uv` release the SHA-pinned
+`setup-uv` action provisions is still chosen upstream at run time, since there is no `version:`
+input and no `[tool.uv] required-version` here (audit finding X-a6f9c62cb0, rated low — upstream
+`uv` already runs in those jobs by design). Nor do SHA pins maintain themselves: the version now
+lives in a bare SHA, matching the sibling pins, so moving it forward is a manual commit.
