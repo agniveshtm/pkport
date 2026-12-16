@@ -480,12 +480,12 @@ def _psutil_listening_sockets() -> list[tuple[int, int | None]]:
 
 
 def _lsof_path() -> str:
-    """The PATH to find lsof on: the caller's, plus the directories macOS keeps it in.
+    """The PATH to run lsof on: the caller's, plus the directories macOS keeps it in.
 
     lsof lives in /usr/sbin, which the default PATH has but the one a virtualenv or a
     service manager hands us may not. The argv keeps the name a literal — no variable
-    command word for a scanner to lose track of — so widening the PATH, for both the
-    lookup and the spawn, is what makes that literal find the binary anyway.
+    command word for a scanner to lose track of — so the child gets a PATH carrying those
+    directories, and the spawn's own lookup is what finds the binary.
     """
     path = os.environ.get("PATH", "")
     entries = path.split(os.pathsep) if path else []
@@ -520,10 +520,12 @@ def _parse_lsof_sockets(stdout: str) -> list[tuple[int, int | None]]:
 
 
 def _lsof_listening_sockets() -> list[tuple[int, int | None]]:
-    """The same (port, pid) pairs, for a platform that refuses the socket table."""
-    path = _lsof_path()
-    if shutil.which("lsof", path=path) is None:
-        return []
+    """The same (port, pid) pairs, for a platform that refuses the socket table.
+
+    The name is resolved once, by the spawn itself: there is no separate lookup whose
+    answer a second one could disagree with. A host without lsof fails as
+    FileNotFoundError, an OSError that lands in the same silence as every other failure.
+    """
     try:
         completed = subprocess.run(  # nosec B603 B607
             ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
@@ -531,7 +533,7 @@ def _lsof_listening_sockets() -> list[tuple[int, int | None]]:
             text=True,
             timeout=LSOF_QUERY_TIMEOUT,
             check=False,
-            env={**os.environ, "PATH": path},
+            env={**os.environ, "PATH": _lsof_path()},
         )
     except (OSError, subprocess.SubprocessError):
         return []

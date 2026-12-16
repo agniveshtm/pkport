@@ -336,8 +336,16 @@
   name. 211 -> 217 tests; the fixtures include an OSC 52 clipboard write and a title set.
 - Codacy flagged two new issues on the PR: the lsof spawn passed a resolved path as `argv[0]`,
   which its rule reads as a non-static command, and a test fixture raised
-  `subprocess.TimeoutExpired`. The spawn now passes the literal `lsof` and resolves it on a
-  PATH extended with `/usr/sbin` and `/usr/bin` — for the `shutil.which` lookup and the
-  child's env alike — so the fallback still finds lsof without a variable argv; the test
-  raises `TimeoutError`, an OSError the handler already catches. 217 -> 216 tests (three
+  `subprocess.TimeoutExpired`. The spawn now passes the literal `lsof` on a PATH extended with
+  `/usr/sbin` and `/usr/bin`, so the fallback still finds lsof without a variable argv; the
+  test raises `TimeoutError`, an OSError the handler already catches. 217 -> 216 tests (three
   parametrised cases became two).
+- CodeAnt called the result a critical hole: a bare `lsof` is resolved again after the
+  `shutil.which` check, so a writable PATH directory could swap the binary in between. The
+  mechanism is real and the severity is not — planting a file there needs write access to a
+  PATH directory, which for another user means a world-writable directory on the victim's
+  PATH, and for the same user is no boundary at all; every program invoking a command by name
+  works this way, and `_query_docker()` already did. Taken anyway, because it is a deletion:
+  the `shutil.which` gate is gone and the spawn's own lookup is the only resolution, so there
+  is no check whose answer could disagree with what runs. A host without lsof now fails as a
+  `FileNotFoundError` in the same silence.

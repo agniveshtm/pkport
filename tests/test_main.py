@@ -340,18 +340,12 @@ def test_collect_listening_ports_falls_back_to_lsof_when_the_table_is_denied(mon
     import pkport.main as module
 
     calls = []
-    lookups = []
-
-    def fake_which(name, path=None):
-        lookups.append((name, path))
-        return "/usr/sbin/lsof"
 
     def fake_run(argv, **kwargs):
         calls.append((argv, kwargs))
         return _lsof_output("p123", "n*:3000", "p456", "n[::1]:8080")
 
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", fake_which)
     monkeypatch.setattr("pkport.main.subprocess.run", fake_run)
     monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
 
@@ -376,9 +370,8 @@ def test_collect_listening_ports_falls_back_to_lsof_when_the_table_is_denied(mon
     # without -sTCP:LISTEN every established connection would arrive as a row
     _check("-sTCP:LISTEN" in argv, f"expected the listener filter, got: {argv!r}")
     _check("-nP" in argv, f"expected numeric addresses, got: {argv!r}")
-    # both the lookup and the spawn get the PATH with /usr/sbin on it, or the literal
-    # would not be found on a host whose PATH lacks it
-    _check(lookups and "/usr/sbin" in (lookups[0][1] or ""), f"expected an extended lookup: {lookups!r}")
+    # the child gets a PATH with /usr/sbin on it, or a literal name cannot be found on a
+    # host whose own PATH lacks it
     _check(
         "/usr/sbin" in kwargs.get("env", {}).get("PATH", ""),
         f"expected the spawn to inherit the extended PATH, got: {kwargs.get('env')!r}",
@@ -407,7 +400,11 @@ def test_a_denied_table_without_lsof_returns_an_empty_list(monkeypatch):
     import pkport.main as module
 
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name, path=None: None)
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError("lsof")
+
+    monkeypatch.setattr("pkport.main.subprocess.run", missing)
 
     rows = collect_listening_ports()
 
@@ -419,7 +416,6 @@ def test_a_broken_lsof_does_not_break_the_scan(monkeypatch):
     import pkport.main as module
 
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name, path=None: "/usr/sbin/lsof")
 
     def timed_out(argv, **kwargs):
         # TimeoutError is an OSError; the handler catches both that and SubprocessError
@@ -442,7 +438,6 @@ def test_a_broken_lsof_does_not_break_the_scan(monkeypatch):
 )
 def test_lsof_returns_no_rows_from_a_non_zero_run(monkeypatch, returncode, stdout):
     monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
-    monkeypatch.setattr("pkport.main.shutil.which", lambda name, path=None: "/usr/sbin/lsof")
     monkeypatch.setattr(
         "pkport.main.subprocess.run",
         lambda argv, **kwargs: SimpleNamespace(returncode=returncode, stdout=stdout),
