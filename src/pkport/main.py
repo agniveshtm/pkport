@@ -562,17 +562,6 @@ def _parse_lsof_sockets(stdout: str, protocol: str = "tcp") -> list[tuple[int, i
     return sockets
 
 
-def _lsof_command(protocol: str) -> list[str]:
-    """The argv that asks lsof for one protocol's sockets.
-
-    The literal name is deliberate — a scanner can follow it, and the spawn resolves it
-    against the PATH `_lsof_path()` extends.
-    """
-    if protocol == "tcp":
-        return ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"]
-    return ["lsof", "-nP", "-iUDP", "-F", "pn"]
-
-
 def _lsof_listening_sockets(protocol: str = "tcp") -> list[tuple[str, int, int | None]]:
     """The same triples, for a platform that refuses the socket table.
 
@@ -580,19 +569,31 @@ def _lsof_listening_sockets(protocol: str = "tcp") -> list[tuple[str, int, int |
     answer a second one could disagree with. A host without lsof fails as
     FileNotFoundError, an OSError that lands in the same silence as every other failure.
     `all` is two calls, one per protocol, because lsof's TCP listener filter does not
-    apply to UDP.
+    apply to UDP. Each call spells its argv out in place rather than taking a list built
+    elsewhere: a scanner has to be able to read the command it is auditing.
     """
     sockets: list[tuple[str, int, int | None]] = []
+    env = {**os.environ, "PATH": _lsof_path()}
     for proto in _protocol_list(protocol):
         try:
-            completed = subprocess.run(  # nosec B603 B607
-                _lsof_command(proto),
-                capture_output=True,
-                text=True,
-                timeout=LSOF_QUERY_TIMEOUT,
-                check=False,
-                env={**os.environ, "PATH": _lsof_path()},
-            )
+            if proto == "tcp":
+                completed = subprocess.run(  # nosec B603 B607
+                    ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
+                    capture_output=True,
+                    text=True,
+                    timeout=LSOF_QUERY_TIMEOUT,
+                    check=False,
+                    env=env,
+                )
+            else:
+                completed = subprocess.run(  # nosec B603 B607
+                    ["lsof", "-nP", "-iUDP", "-F", "pn"],
+                    capture_output=True,
+                    text=True,
+                    timeout=LSOF_QUERY_TIMEOUT,
+                    check=False,
+                    env=env,
+                )
         except (OSError, subprocess.SubprocessError):
             continue
         # lsof exits 1 to mean "matched nothing", which is an answer; 2 and up are its errors
