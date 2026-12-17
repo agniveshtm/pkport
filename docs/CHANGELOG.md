@@ -7,6 +7,16 @@ and `pkport.exe`.
 
 ## [Unreleased]
 
+### Added
+
+- `--protocol tcp|udp|all` picks which socket type the listing, the picker and `--json` scan;
+  the default stays `tcp`, and a TCP listing is unchanged. UDP has no listening state, so a
+  socket with a peer address is treated as a client on an ephemeral port and left out, which
+  leaves the listeners — a DNS resolver on 53, mDNS on 5353, a game server. With `all` a port
+  number held over both TCP and UDP renders as two rows rather than merging its owners: the
+  table gains a `PROTO` column and `--json` a `protocol` field. `--kill` and `--wait` act on
+  one port, so they need one protocol — `--protocol all` is a usage error there. Added for #30.
+
 ## [0.6.1] — 2026-12-16
 
 ### Fixed

@@ -30,6 +30,9 @@ from pkport.ui import HINT, STYLE, print_banner, print_cancelled
 @dataclass
 class PortRow:
     port: int
+    # "tcp" or "udp". A port number alone is not an identity: tcp/8080 and udp/8080 can be
+    # held by different processes at the same time, and collapsing them would merge two rows.
+    protocol: str = "tcp"
     pids: set[int] = field(default_factory=set)
     names: set[str] = field(default_factory=set)
     paths: set[str] = field(default_factory=set)
@@ -46,6 +49,7 @@ class ProcessRow:
 
     pids: set[int] = field(default_factory=set)
     ports: set[int] = field(default_factory=set)
+    protocol: str = "tcp"
     names: set[str] = field(default_factory=set)
     paths: set[str] = field(default_factory=set)
     users: set[str] = field(default_factory=set)
@@ -73,33 +77,39 @@ def _matches_query(row: Row, query: str) -> bool:
     """Whether a row matches a typed filter.
 
     Scoped to the fields worth searching — the port, process names, users and container
-    names. The rendered row is deliberately not searched: its PID and CPU digits would match
-    almost any short query, which is what makes filter-over-the-whole-line useless at 40 rows.
+    names, plus the protocol so `udp` can narrow a mixed listing. The rendered row is
+    deliberately not searched: its PID and CPU digits would match almost any short query,
+    which is what makes filter-over-the-whole-line useless at 40 rows.
     """
     needle = query.lower()
     fields = [str(port) for port in row_ports(row)]
+    fields.append(row.protocol)
     fields.extend(row.names)
     fields.extend(row.users)
     fields.extend(row.containers)
     return any(needle in field.lower() for field in fields)
 
 
-def row_payload(row: PortRow, show_paths: bool = False) -> dict:
+def row_payload(
+    row: PortRow, show_paths: bool = False, show_protocol: bool = False
+) -> dict:
     """The machine-readable form of a row.
 
     Built from the model, never from the table: column order, widths and the ⚠ marker are
     presentation and must not leak into JSON. A set renders as a sorted list and stays empty
     rather than null when nothing could be read, so a process genuinely named `?` is still
     distinguishable from one whose name was denied. Only `cpu` is nullable, because "could not
-    read it" and "read it as 0.0" are different facts.
+    read it" and "read it as 0.0" are different facts. `protocol` joins the object only when
+    the scan covered both socket types — the same condition as the PROTO column — because a
+    TCP-only listing cannot have a collision to disambiguate.
     """
-    payload = {
-        "port": row.port,
-        "pids": sorted(row.pids),
-        "names": sorted(row.names),
-        "users": sorted(row.users),
-        "cpu": row.cpu,
-    }
+    payload: dict[str, object] = {"port": row.port}
+    if show_protocol:
+        payload["protocol"] = row.protocol
+    payload["pids"] = sorted(row.pids)
+    payload["names"] = sorted(row.names)
+    payload["users"] = sorted(row.users)
+    payload["cpu"] = row.cpu
     if show_paths:
         payload["paths"] = sorted(row.paths)
     return payload
@@ -122,14 +132,16 @@ def group_by_process(rows: list[PortRow]) -> list[ProcessRow]:
     Grouped by the whole pid *set* rather than a single pid: one port can be held
     by several processes, and a PortRow carries only their summed CPU, so splitting
     it per process would have to invent an attribution. Rows with no resolvable pid
-    group together and stay unselectable, exactly as they were.
+    group together and stay unselectable, exactly as they were. The protocol is part of
+    the key too: a grouped row lists port numbers, and a number held over both TCP and UDP
+    means two different sinks, so those stay two rows.
     """
-    groups: dict[frozenset[int], ProcessRow] = {}
+    groups: dict[tuple[frozenset[int], str], ProcessRow] = {}
     for row in rows:
-        key = frozenset(row.pids)
+        key = (frozenset(row.pids), row.protocol)
         group = groups.get(key)
         if group is None:
-            group = ProcessRow(pids=set(row.pids))
+            group = ProcessRow(pids=set(row.pids), protocol=row.protocol)
             groups[key] = group
         group.ports.add(row.port)
         group.names.update(row.names)
@@ -140,7 +152,7 @@ def group_by_process(rows: list[PortRow]) -> list[ProcessRow]:
             # every row in a group came from the same pid set, so they all carry the
             # same total; adding them would multiply it by the number of ports
             group.cpu = row.cpu if group.cpu is None else max(group.cpu, row.cpu)
-    return sorted(groups.values(), key=lambda group: min(group.ports))
+    return sorted(groups.values(), key=lambda group: (min(group.ports), group.protocol))
 
 
 # (header, width, alignment). A width of 0 means "as wide as the content".
@@ -163,6 +175,10 @@ GROUPED_COLUMNS = (
 )
 
 PATH_COLUMN = ("PATH", 0, "<")
+
+# Shown only when the scan covers both protocols, which is the only time a reader has to
+# tell two rows with the same port number apart.
+PROTO_COLUMN = ("PROTO", 6, "<")
 
 # Gutter for multi-select. Both marks are the same width so the header, which carries
 # the blank one, stays aligned with the rows.
@@ -288,21 +304,31 @@ _RowT = TypeVar("_RowT", bound=Row)
 # The orders the listing and the picker can start in.
 SORT_KEYS = ("port", "cpu", "name")
 
+# What `--protocol` accepts. `all` scans both socket types; the default is tcp alone so an
+# existing invocation sees exactly the rows it always did.
+PROTOCOLS = ("tcp", "udp", "all")
+
+
+def _protocol_list(protocol: str) -> tuple[str, ...]:
+    """The socket types to read for a `--protocol` value."""
+    return ("tcp", "udp") if protocol == "all" else (protocol,)
+
 
 def sort_rows(rows: Sequence[_RowT], key: str = "port") -> list[_RowT]:
     """Order rows for display.
 
     `cpu` is descending, and an unreadable sample sorts last rather than as zero — otherwise a
-    denied read would rank as an idle process. Every key breaks ties by port ascending, which
-    is what stops the list reordering itself between scans as the samples move.
+    denied read would rank as an idle process. Every key breaks ties by port ascending, then by
+    protocol, which is what stops the list reordering itself between scans as the samples move
+    and keeps tcp before udp when one port number has both.
     """
 
-    def port_key(row: _RowT) -> int:
-        return min(row_ports(row))
+    def port_key(row: _RowT) -> tuple[int, str]:
+        return (min(row_ports(row)), cast(PortRow | ProcessRow, row).protocol)
 
     if key == "cpu":
 
-        def cpu_key(row: _RowT) -> tuple[int, float, int]:
+        def cpu_key(row: _RowT) -> tuple[int, float, tuple[int, str]]:
             if row.cpu is None:
                 return (1, 0.0, port_key(row))
             return (0, -row.cpu, port_key(row))
@@ -459,23 +485,37 @@ PARTIAL_SCAN_NOTE = (
 )
 
 
-def _empty_scan_message() -> str:
+def _protocol_label(protocol: str) -> str:
+    """"TCP", "UDP" or "TCP and UDP" — how a sentence names the selected sockets."""
+    return "TCP and UDP" if protocol == "all" else protocol.upper()
+
+
+def _empty_scan_message(protocol: str = "tcp") -> str:
     """Nothing came back, which is not the same fact as nothing being listened on."""
     if _LAST_SCAN_PARTIAL:
         return "The socket table was refused, and lsof saw no listener this user can access."
-    return "No TCP ports are being listened on."
+    return f"No {_protocol_label(protocol)} ports are being listened on."
 
 
-def _psutil_listening_sockets() -> list[tuple[int, int | None]]:
-    """(port, pid) for every listening TCP socket, as the kernel reports it."""
-    sockets: list[tuple[int, int | None]] = []
-    for conn in psutil.net_connections(kind="tcp"):
-        if conn.status != psutil.CONN_LISTEN:
-            continue
-        port = getattr(conn.laddr, "port", None)
-        if port is None:
-            continue
-        sockets.append((port, conn.pid))
+def _psutil_listening_sockets(protocol: str = "tcp") -> list[tuple[str, int, int | None]]:
+    """(protocol, port, pid) for every listening socket of the requested type(s).
+
+    TCP has a listening state to filter on. UDP has none — every socket is just bound —
+    so the filter is the peer instead: a UDP socket with a remote address is a client with
+    an ephemeral local port, not a listener.
+    """
+    sockets: list[tuple[str, int, int | None]] = []
+    for proto in _protocol_list(protocol):
+        for conn in psutil.net_connections(kind=proto):
+            if proto == "tcp":
+                if conn.status != psutil.CONN_LISTEN:
+                    continue
+            elif conn.raddr:
+                continue
+            port = getattr(conn.laddr, "port", None)
+            if port is None:
+                continue
+            sockets.append((proto, port, conn.pid))
     return sockets
 
 
@@ -493,14 +533,15 @@ def _lsof_path() -> str:
     return os.pathsep.join(entries + extra)
 
 
-def _parse_lsof_sockets(stdout: str) -> list[tuple[int, int | None]]:
+def _parse_lsof_sockets(stdout: str, protocol: str = "tcp") -> list[tuple[int, int | None]]:
     """(port, pid) pairs from `lsof -F pn` field output.
 
     With `-F`, lsof prints one field per line behind a leading letter: `p<pid>` opens a
     process block and every `n<address>` after it is one of that process' files. An address
     is `host:port` — `*:8080`, `127.0.0.1:3000`, `[::1]:443` — so only the tail is read,
-    and `-nP` guarantees it is numeric. A socket that belongs to no process has no `p`
-    block and keeps pid None, exactly as psutil reports it.
+    and `-nP` guarantees it is numeric. A connected UDP socket prints its peer after `->`
+    and is a client, not a listener, so it is skipped. A socket that belongs to no process
+    has no `p` block and keeps pid None, exactly as psutil reports it.
     """
     sockets: list[tuple[int, int | None]] = []
     pid: int | None = None
@@ -512,6 +553,8 @@ def _parse_lsof_sockets(stdout: str) -> list[tuple[int, int | None]]:
             except ValueError:
                 pid = None
         elif tag == "n":
+            if protocol == "udp" and "->" in value:
+                continue
             try:
                 sockets.append((int(value.rpartition(":")[2]), pid))
             except ValueError:
@@ -519,32 +562,51 @@ def _parse_lsof_sockets(stdout: str) -> list[tuple[int, int | None]]:
     return sockets
 
 
-def _lsof_listening_sockets() -> list[tuple[int, int | None]]:
-    """The same (port, pid) pairs, for a platform that refuses the socket table.
+def _lsof_listening_sockets(protocol: str = "tcp") -> list[tuple[str, int, int | None]]:
+    """The same triples, for a platform that refuses the socket table.
 
     The name is resolved once, by the spawn itself: there is no separate lookup whose
     answer a second one could disagree with. A host without lsof fails as
     FileNotFoundError, an OSError that lands in the same silence as every other failure.
+    `all` is two calls, one per protocol, because lsof's TCP listener filter does not
+    apply to UDP. Each call spells its argv out in place rather than taking a list built
+    elsewhere: a scanner has to be able to read the command it is auditing.
     """
-    try:
-        completed = subprocess.run(  # nosec B603 B607
-            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
-            capture_output=True,
-            text=True,
-            timeout=LSOF_QUERY_TIMEOUT,
-            check=False,
-            env={**os.environ, "PATH": _lsof_path()},
+    sockets: list[tuple[str, int, int | None]] = []
+    env = {**os.environ, "PATH": _lsof_path()}
+    for proto in _protocol_list(protocol):
+        try:
+            if proto == "tcp":
+                completed = subprocess.run(  # nosec B603 B607
+                    ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"],
+                    capture_output=True,
+                    text=True,
+                    timeout=LSOF_QUERY_TIMEOUT,
+                    check=False,
+                    env=env,
+                )
+            else:
+                completed = subprocess.run(  # nosec B603 B607
+                    ["lsof", "-nP", "-iUDP", "-F", "pn"],
+                    capture_output=True,
+                    text=True,
+                    timeout=LSOF_QUERY_TIMEOUT,
+                    check=False,
+                    env=env,
+                )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        # lsof exits 1 to mean "matched nothing", which is an answer; 2 and up are its errors
+        if completed.returncode not in (0, 1):
+            continue
+        sockets.extend(
+            (proto, port, pid) for port, pid in _parse_lsof_sockets(completed.stdout, proto)
         )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    # lsof exits 1 to mean "matched nothing", which is an answer; 2 and up are its errors
-    if completed.returncode not in (0, 1):
-        return []
-    return _parse_lsof_sockets(completed.stdout)
+    return sockets
 
 
-def _listening_sockets() -> tuple[list[tuple[int, int | None]], bool]:
-    """Every listening TCP socket as (port, pid), plus whether that view is incomplete.
+def _listening_sockets(protocol: str = "tcp") -> tuple[list[tuple[str, int, int | None]], bool]:
+    """Listening sockets as (protocol, port, pid), plus whether that view is incomplete.
 
     The psutil table is the whole truth and costs one call. macOS refuses it to an
     unprivileged process unless every connection is root-owned — psutil raises rather than
@@ -553,23 +615,23 @@ def _listening_sockets() -> tuple[list[tuple[int, int | None]], bool]:
     could kill, so the partial list is the actionable one, not a broken one.
     """
     try:
-        return _psutil_listening_sockets(), False
+        return _psutil_listening_sockets(protocol), False
     except psutil.AccessDenied:
-        return _lsof_listening_sockets(), True
+        return _lsof_listening_sockets(protocol), True
 
 
 def collect_listening_ports(
-    collect_paths: bool = False, cache: ProcCache | None = None
+    collect_paths: bool = False, cache: ProcCache | None = None, protocol: str = "tcp"
 ) -> list[PortRow]:
     global _LAST_SCAN_PARTIAL
     cache = cache if cache is not None else ProcCache()
     with cache.lock:
-        sockets, partial = _listening_sockets()
+        sockets, partial = _listening_sockets(protocol)
         _LAST_SCAN_PARTIAL = partial
-        rows: dict[int, PortRow] = {}
+        rows: dict[tuple[str, int], PortRow] = {}
         seen: set[int] = set()
-        for port, pid in sockets:
-            row = rows.setdefault(port, PortRow(port=port))
+        for proto, port, pid in sockets:
+            row = rows.setdefault((proto, port), PortRow(port=port, protocol=proto))
             if pid is None:
                 continue
             row.pids.add(pid)
@@ -593,7 +655,8 @@ def collect_listening_ports(
         for row in rows.values():
             known = [samples[pid] for pid in row.pids if pid in samples]
             row.cpu = sum(known) if known else None
-        return [rows[port] for port in sorted(rows)]
+        # by port, then protocol: tcp/8080 before udp/8080, and tcp-only order is unchanged
+        return [rows[key] for key in sorted(rows, key=lambda key: (key[1], key[0]))]
 
 
 def _published_ports(ports_field: str) -> set[int]:
@@ -694,20 +757,22 @@ def annotate_containers(rows: list[PortRow]) -> None:
         return
     mapping = docker_containers()
     for row in rows:
+        if row.protocol != "tcp":
+            continue  # Docker publishes TCP ports; the same number on UDP is someone else
         name = mapping.get(row.port)
         if name is not None:
             row.containers.add(name)
 
 
 def scan_ports(
-    collect_paths: bool = False, cache: ProcCache | None = None
+    collect_paths: bool = False, cache: ProcCache | None = None, protocol: str = "tcp"
 ) -> list[PortRow]:
     """Scan the listening ports, then annotate the ones a container publishes.
 
     The Docker step stays outside `ProcCache.lock` on purpose: it shells out, and holding
     the cache lock across it would block the picker's CPU tick for the query's duration.
     """
-    rows = collect_listening_ports(collect_paths=collect_paths, cache=cache)
+    rows = collect_listening_ports(collect_paths=collect_paths, cache=cache, protocol=protocol)
     annotate_containers(rows)
     return rows
 
@@ -809,14 +874,20 @@ def system_warning(row: Row) -> str:
     )
 
 
-def _columns(show_paths: bool, grouped: bool = False) -> tuple[tuple[str, int, str], ...]:
+def _columns(
+    show_paths: bool, grouped: bool = False, show_protocol: bool = False
+) -> tuple[tuple[str, int, str], ...]:
     base = GROUPED_COLUMNS if grouped else COLUMNS
+    if show_protocol:
+        base = base[:1] + (PROTO_COLUMN,) + base[1:]
     return base + (PATH_COLUMN,) if show_paths else base
 
 
-def _format_cells(cells: list[str], show_paths: bool, grouped: bool = False) -> str:
+def _format_cells(
+    cells: list[str], show_paths: bool, grouped: bool = False, show_protocol: bool = False
+) -> str:
     padded = []
-    for cell, (_, width, align) in zip(cells, _columns(show_paths, grouped)):
+    for cell, (_, width, align) in zip(cells, _columns(show_paths, grouped, show_protocol)):
         if width <= 0:
             padded.append(cell)
         else:
@@ -824,9 +895,14 @@ def _format_cells(cells: list[str], show_paths: bool, grouped: bool = False) -> 
     return " ".join(padded).rstrip()
 
 
-def format_header(show_paths: bool = False, grouped: bool = False) -> str:
+def format_header(
+    show_paths: bool = False, grouped: bool = False, show_protocol: bool = False
+) -> str:
     return _format_cells(
-        [header for header, _, _ in _columns(show_paths, grouped)], show_paths, grouped
+        [header for header, _, _ in _columns(show_paths, grouped, show_protocol)],
+        show_paths,
+        grouped,
+        show_protocol,
     )
 
 
@@ -856,7 +932,7 @@ def _printable(text: str) -> str:
     return "".join(ch if ch.isprintable() else "?" for ch in text)
 
 
-def _cells(row: Row, show_paths: bool) -> list[str]:
+def _cells(row: Row, show_paths: bool, show_protocol: bool = False) -> list[str]:
     pids = ", ".join(map(str, sorted(row.pids))) or "-"
     users = _printable(", ".join(sorted(row.users))) or "?"
     names = _printable(", ".join(sorted(row.names))) or "?"
@@ -866,13 +942,20 @@ def _cells(row: Row, show_paths: bool) -> list[str]:
     cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
     ports_width = _columns(show_paths, isinstance(row, ProcessRow))[0][1]
     cells = [_ports_cell(row, ports_width), pids, name_cell, users, cpu]
+    if show_protocol:
+        cells.insert(1, row.protocol)
     if show_paths:
         cells.append(_printable(", ".join(sorted(row.paths))) or "?")
     return cells
 
 
-def format_row(row: Row, show_paths: bool = False) -> str:
-    return _format_cells(_cells(row, show_paths), show_paths, isinstance(row, ProcessRow))
+def format_row(row: Row, show_paths: bool = False, show_protocol: bool = False) -> str:
+    return _format_cells(
+        _cells(row, show_paths, show_protocol),
+        show_paths,
+        isinstance(row, ProcessRow),
+        show_protocol,
+    )
 
 
 def apply_cpu_update(
@@ -957,10 +1040,12 @@ def select_row(
     project: Path | None = None,
     show_paths: bool = False,
     sort: str = "port",
+    show_protocol: bool = False,
 ) -> list[Row] | CustomPortRequest | None:
     state: dict = {
         "show_paths": show_paths,
         "sort": sort,
+        "show_protocol": show_protocol,
         "grouped": False,
         "filter_cwd": False,
         "filter_fell_back": False,
@@ -1007,7 +1092,9 @@ def select_row(
         return all(state["selected"].get(port) == pids for port in row_ports(row))
 
     def header_text() -> str:
-        text = UNSELECTED_MARK + format_header(state["show_paths"], state["grouped"])
+        text = UNSELECTED_MARK + format_header(
+            state["show_paths"], state["grouped"], state["show_protocol"]
+        )
         if state["filter_cwd"]:
             if state["filter_fell_back"]:
                 text += "   ⚠ no process belongs to this project, showing all"
@@ -1021,7 +1108,7 @@ def select_row(
 
     def label_for(row: Row) -> str:
         gutter = SELECTED_MARK if is_marked(row) else UNSELECTED_MARK
-        return gutter + format_row(row, state["show_paths"])
+        return gutter + format_row(row, state["show_paths"], state["show_protocol"])
 
     header = questionary.Separator(header_text())
 
@@ -1370,11 +1457,16 @@ def confirm_exit_to_interactive() -> None:
     ).ask(kbi_msg="")
 
 
-def resolve_port(rows: Sequence[Row], port: int) -> Row | None:
+def resolve_port(rows: Sequence[Row], port: int, protocol: str = "tcp") -> Row | None:
     """Look up `port` in `rows`; print a warning and return None if it can't be killed."""
     row = next((r for r in rows if port in row_ports(r)), None)
     if row is None:
-        click.echo(click.style(f"Port {port}: no TCP process is listening on it", fg="yellow"))
+        click.echo(
+            click.style(
+                f"Port {port}: no {_protocol_label(protocol)} process is listening on it",
+                fg="yellow",
+            )
+        )
         return None
     if not row.pids:
         click.echo(click.style(f"Port {port}: listening, but no process could be identified", fg="yellow"))
@@ -1382,13 +1474,15 @@ def resolve_port(rows: Sequence[Row], port: int) -> Row | None:
     return row
 
 
-def print_rows(rows: list[PortRow], show_paths: bool = False, note: str = "") -> None:
-    header = format_header(show_paths)
+def print_rows(
+    rows: list[PortRow], show_paths: bool = False, note: str = "", show_protocol: bool = False
+) -> None:
+    header = format_header(show_paths, show_protocol=show_protocol)
     if note:
         header += f"   {note}"
     click.echo(click.style(header, fg="bright_black"))
     for row in rows:
-        click.echo(format_row(row, show_paths))
+        click.echo(format_row(row, show_paths, show_protocol))
 
 
 def interactive_tui(
@@ -1396,35 +1490,38 @@ def interactive_tui(
     project: Path | None = None,
     show_paths: bool = False,
     sort: str = "port",
+    protocol: str = "tcp",
 ) -> None:
     print_banner(subtitle)
     cache = ProcCache()
+    show_protocol = protocol == "all"
     while True:
-        rows = scan_ports(collect_paths=show_paths, cache=cache)
+        rows = scan_ports(collect_paths=show_paths, cache=cache, protocol=protocol)
         if not rows:
-            click.echo(click.style(_empty_scan_message(), fg="yellow"))
+            click.echo(click.style(_empty_scan_message(protocol), fg="yellow"))
             return
         if not any(row.pids for row in rows):
             # a picker with no selectable choice makes questionary raise on 'pointed_at'
             click.echo(
                 click.style(
-                    "Listening TCP ports found, but none could be attributed to a process. "
-                    "Try running with elevated permissions.",
+                    f"Listening {_protocol_label(protocol)} ports found, but none could be "
+                    "attributed to a process. Try running with elevated permissions.",
                     fg="yellow",
                 )
             )
-            print_rows(rows)
+            print_rows(rows, show_protocol=show_protocol)
             return
         picked = select_row(
             rows,
             rescan=lambda show_paths: scan_ports(
-                collect_paths=show_paths, cache=cache
+                collect_paths=show_paths, cache=cache, protocol=protocol
             ),
             # CPU-only: skips the per-process name/owner reads a full scan repeats
             refresh_cpu=lambda: _sample_cpu(cache),
             project=project,
             show_paths=show_paths,
             sort=sort,
+            show_protocol=show_protocol,
         )
         if picked is None:
             print_cancelled()
@@ -1441,8 +1538,8 @@ def interactive_tui(
                 continue
             # a `p` rescan inside the picker made the loop's rows stale, so look the
             # typed port up against a current scan instead of possibly-dead pids
-            rows = scan_ports(cache=cache)
-            row = resolve_port(rows, port)
+            rows = scan_ports(cache=cache, protocol=protocol)
+            row = resolve_port(rows, port, protocol)
             if row is None:
                 # resolve_port already printed the reason; keep it visible above the next list
                 continue
@@ -1479,8 +1576,10 @@ def list_plain(
     project: Path | None = None,
     as_json: bool = False,
     sort: str = "port",
+    protocol: str = "tcp",
 ) -> None:
-    rows = scan_ports(collect_paths=show_paths)
+    rows = scan_ports(collect_paths=show_paths, protocol=protocol)
+    show_protocol = protocol == "all"
     if _LAST_SCAN_PARTIAL:
         # before the table, and on stderr when stdout is a JSON document
         click.echo(click.style(PARTIAL_SCAN_NOTE, fg="yellow"), err=as_json)
@@ -1488,7 +1587,7 @@ def list_plain(
         if as_json:
             click.echo("[]")
         else:
-            click.echo(click.style(_empty_scan_message(), fg="yellow"))
+            click.echo(click.style(_empty_scan_message(protocol), fg="yellow"))
         return
     note = ""
     if project is not None:
@@ -1508,9 +1607,13 @@ def list_plain(
             )
     rows = sort_rows(rows, sort)
     if as_json:
-        click.echo(json.dumps([row_payload(row, show_paths) for row in rows], indent=2))
+        click.echo(
+            json.dumps(
+                [row_payload(row, show_paths, show_protocol) for row in rows], indent=2
+            )
+        )
         return
-    print_rows(rows, show_paths, note)
+    print_rows(rows, show_paths, note, show_protocol)
 
 
 def run(
@@ -1518,24 +1621,30 @@ def run(
     project: Path | None = None,
     show_paths: bool = False,
     sort: str = "port",
+    protocol: str = "tcp",
 ) -> None:
     if sys.stdin.isatty() and sys.stdout.isatty():
-        interactive_tui(subtitle, project=project, show_paths=show_paths, sort=sort)
+        interactive_tui(
+            subtitle, project=project, show_paths=show_paths, sort=sort, protocol=protocol
+        )
     else:
         print_banner(subtitle)
-        list_plain(show_paths=show_paths, project=project, sort=sort)
+        list_plain(show_paths=show_paths, project=project, sort=sort, protocol=protocol)
 
 
-def _port_is_free(port: int) -> bool:
+def _port_is_free(port: int, protocol: str = "tcp") -> bool:
     """Whether `port` can be bound on loopback right now.
 
     The fallback for platforms that refuse the socket table to an unprivileged process. Asking
     "can I bind it" rather than "can I connect to it" creates no connections, so repeated polls
     cannot fill a listener's accept backlog and turn a busy port into a refused one. It answers
     for a listener on `0.0.0.0` or `127.0.0.1`; a server bound to a single non-loopback address
-    would read as free, which is the price of asking without privileges.
+    would read as free, which is the price of asking without privileges. The socket type
+    follows the protocol: a UDP listener holds a datagram socket, so a stream bind would
+    succeed right beside it.
     """
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    socktype = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
+    probe = socket.socket(socket.AF_INET, socktype)
     try:
         probe.bind(("127.0.0.1", port))
         return True
@@ -1545,7 +1654,7 @@ def _port_is_free(port: int) -> bool:
         probe.close()
 
 
-def _port_is_listening(port: int) -> bool:
+def _port_is_listening(port: int, protocol: str = "tcp") -> bool:
     """Whether anything is listening on `port` right now.
 
     Deliberately not collect_listening_ports(): that primes a CPU sample per pid with a ~100ms
@@ -1553,28 +1662,35 @@ def _port_is_listening(port: int) -> bool:
     iteration for an answer the socket table gives in about a millisecond.
     """
     try:
-        for conn in psutil.net_connections(kind="tcp"):
-            if conn.status == psutil.CONN_LISTEN and getattr(conn.laddr, "port", None) == port:
+        for conn in psutil.net_connections(kind=protocol):
+            if getattr(conn.laddr, "port", None) != port:
+                continue
+            if protocol == "tcp":
+                if conn.status == psutil.CONN_LISTEN:
+                    return True
+            elif not conn.raddr:  # a connected UDP socket is a client, not a listener
                 return True
         return False
     except psutil.AccessDenied:
         # macOS refuses the table unless every connection is root-owned - psutil says so
         # outright and does not swallow it - so ask the port itself instead of failing the wait.
-        return not _port_is_free(port)
+        return not _port_is_free(port, protocol)
 
 
 def _clear_progress() -> None:
     click.echo("\r" + " " * 64 + "\r", nl=False)
 
 
-def wait_for_port(port: int, timeout: float | None = None, kill: bool = False) -> int:
+def wait_for_port(
+    port: int, timeout: float | None = None, kill: bool = False, protocol: str = "tcp"
+) -> int:
     """Block until `port` stops listening, then report through the exit code.
 
     The wait is observational: nothing is bound, reserved or held, and the only thing blocked
     is this process. Progress is drawn only on a terminal, so a pipe captures silence.
     """
-    if kill and _port_is_listening(port):
-        row = resolve_port(scan_ports(), port)
+    if kill and _port_is_listening(port, protocol):
+        row = resolve_port(scan_ports(), port, protocol)
         if row is not None:
             result = kill_row(row)
             click.echo(click.style(result.message, fg=result.color))
@@ -1587,7 +1703,7 @@ def wait_for_port(port: int, timeout: float | None = None, kill: bool = False) -
     started = monotonic()
     deadline = None if timeout is None else started + timeout
     frame = 0
-    while _port_is_listening(port):
+    while _port_is_listening(port, protocol):
         if deadline is not None and monotonic() >= deadline:
             if interactive:
                 _clear_progress()
@@ -1605,10 +1721,10 @@ def wait_for_port(port: int, timeout: float | None = None, kill: bool = False) -
     return EXIT_OK
 
 
-def kill_port_flow(port: int, assume_yes: bool) -> int:
+def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
     """Kill `port`; return the process exit code for the outcome."""
     print_banner(f"Kill process on port {port}")
-    row = resolve_port(scan_ports(), port)
+    row = resolve_port(scan_ports(protocol=protocol), port, protocol)
     if row is None:
         return EXIT_NOTHING
     if is_system_process(row):
@@ -1643,6 +1759,15 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
 )
 @click.option("--paths", is_flag=True, help="Include each process's executable path.")
 @click.option(
+    "--protocol",
+    "protocol",
+    type=click.Choice(PROTOCOLS, case_sensitive=False),
+    default="tcp",
+    show_default=True,
+    help="Socket type to scan: tcp, udp, or all. UDP has no listening state, so connected "
+    "client sockets are left out. --kill and --wait need one protocol, not all.",
+)
+@click.option(
     "--json",
     "as_json",
     is_flag=True,
@@ -1676,32 +1801,42 @@ def kill_port_flow(port: int, assume_yes: bool) -> int:
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
 def main(
-    ctx, list_, kill, yes, filter_cwd, paths, as_json, sort_key, wait_port, wait_timeout
+    ctx, list_, kill, yes, filter_cwd, paths, as_json, sort_key, wait_port, wait_timeout,
+    protocol,
 ):
     """Discover and kill dev server ports"""
     project = project_root() if filter_cwd else None
     if wait_timeout is not None and wait_port is None:
         raise click.UsageError("--timeout only applies to --wait")
+    if protocol == "all" and (kill is not None or wait_port is not None):
+        # a port number is not an identity across protocols: tcp/8080 and udp/8080 can be
+        # two different processes, and guessing which one to act on is not ours to do
+        raise click.UsageError("--kill and --wait need one protocol: use --protocol tcp or udp")
     if wait_port is not None:
         if list_ or as_json:
             raise click.UsageError("--wait does not combine with the listing")
         # the issue's "kill then wait". --kill already takes a PORT here, so the combination is
         # `--wait P --kill P` rather than a boolean modifier; any other pair kills then waits.
         if kill is not None:
-            code = kill_port_flow(kill, yes)
+            code = kill_port_flow(kill, yes, protocol=protocol)
             if kill == wait_port and code != EXIT_OK:
                 ctx.exit(code)  # could not free it, so waiting would only time out
-        ctx.exit(wait_for_port(wait_port, wait_timeout))
+        ctx.exit(wait_for_port(wait_port, wait_timeout, protocol=protocol))
     if as_json and kill is not None:
         raise click.UsageError("--json describes the listing; -k reports through its exit code")
     if list_ or as_json:
         if not as_json:
-            print_banner("Listening TCP ports")
-        list_plain(show_paths=paths, project=project, as_json=as_json, sort=sort_key)
+            print_banner(f"Listening {_protocol_label(protocol)} ports")
+        list_plain(
+            show_paths=paths, project=project, as_json=as_json, sort=sort_key, protocol=protocol
+        )
         ctx.exit()
     if kill is not None:
-        ctx.exit(kill_port_flow(kill, yes))
-    run("Discover and kill dev server ports", project=project, show_paths=paths, sort=sort_key)
+        ctx.exit(kill_port_flow(kill, yes, protocol=protocol))
+    run(
+        "Discover and kill dev server ports", project=project, show_paths=paths, sort=sort_key,
+        protocol=protocol,
+    )
 
 
 if __name__ == "__main__":

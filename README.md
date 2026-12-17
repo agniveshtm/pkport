@@ -17,7 +17,7 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 
 ## Features
 
-- **Auto-discovery** — scans all TCP listening ports and resolves the owning process names.
+- **Auto-discovery** — scans listening TCP ports (UDP with `--protocol`) and resolves the owning process names.
 - **Interactive TUI** — pick a port from a searchable/enhanced menu, confirm, and kill it without leaving the terminal.
 - **Plain-text listing** — `pkport -l` prints a clean table of ports, PIDs, process owners, and CPU usage.
 - **Live CPU** — while the picker is open the `CPU` column re-reads every couple of seconds, so a process that starts burning a core shows up without relaunching.
@@ -76,28 +76,18 @@ pkport/
 
 ## Flow
 
-```
-$ pkport
-        │
-        ▼
-┌───────────────────────┐
-│   Print ASCII banner  │
-└───────────────────────┘
-        │
-        ▼
-┌───────────────────────┐
-│  Scan TCP listening   │
-│  ports (psutil)       │
-└───────────────────────┘
-        │
-        ▼
-┌───────────────────────┐        ┌───────────────────────────────┐
-│   Interactive picker  │───────▶│  Confirm kill (y/n)           │
-│   (↑/↓ · Enter · p·a) │        │  → kills process(es) on port │
-└───────────────────────┘        └───────────────────────────────┘
-        │
-        ▼
-   Refresh & repeat
+```mermaid
+flowchart TD
+    cli(["pkport"]) --> banner["Print ASCII banner"]
+    banner --> scan["Scan listening ports<br/>(tcp by default)"]
+    scan --> picker["Interactive picker<br/>↑/↓ · Enter · p · a"]
+    picker --> confirm["Confirm kill (y/n)<br/>→ kills process(es) on port"]
+    confirm -->|again| scan
+    picker -->|"r / auto-refresh"| scan
+    picker -->|q| quit(["Quit"])
+
+    cli -.->|"pkport -l"| list["List ports and exit"]
+    cli -.->|"pkport -k PORT [-y]"| one["Kill a specific port and exit"]
 ```
 
 Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]` kills a specific port.
@@ -135,7 +125,8 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | Command                 | Description                                              |
 | ----------------------- | -------------------------------------------------------- |
 | `pkport`                | Launch the interactive TUI (or plain list if not a TTY)  |
-| `pkport --list` / `-l`  | List all listening TCP ports with PID and process name   |
+| `pkport --list` / `-l`  | List listening ports with PID and process name           |
+| `pkport --protocol P`   | Socket type to scan: `tcp` (default), `udp`, or `all`    |
 | `pkport --filter-cwd`   | Keep only processes whose working directory or executable is in this project |
 | `pkport --json`         | Print the listing as JSON (always the non-interactive path) |
 | `pkport --sort KEY`     | Order the listing and the picker's initial order: `port` (default), `cpu`, `name` |
@@ -186,7 +177,8 @@ pkport -l --json --paths | jq -r '.[] | [.port, .names[0], .paths[0]] | @tsv'
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `port` | number | the listening TCP port |
+| `port` | number | the listening port |
+| `protocol` | string | `tcp` or `udp`; only with `--protocol all`, omitted otherwise |
 | `pids` | number[] | every pid holding the port, sorted |
 | `names` | string[] | process names, sorted |
 | `users` | string[] | process owners, sorted |
@@ -245,6 +237,23 @@ pkport --wait 8000 --kill 8000 -y && python manage.py runserver
 ```
 
 Progress is drawn only on a terminal, so a pipe captures nothing.
+
+### UDP
+
+UDP has no listening state — every UDP socket is just bound — so `--protocol udp` treats a
+socket that has a peer address as a client on an ephemeral port and leaves it out. What is
+left is the socket waiting for datagrams: a DNS resolver on 53, mDNS on 5353, a game server.
+
+```bash
+pkport -l --protocol udp          # UDP only, same columns as TCP
+pkport -l --protocol all          # both, with a PROTO column
+```
+
+The default stays `tcp`. A port number is not an identity across protocols: tcp/8080 and
+udp/8080 can be two different processes, so with `--protocol all` they render as two rows and
+the table gains a `PROTO` column — `--json` gains a `protocol` field for the same reason.
+`--kill` and `--wait` act on one port, so they need one protocol: `--protocol all` is a usage
+error there.
 
 ## Benchmark
 

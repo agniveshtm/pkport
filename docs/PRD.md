@@ -19,8 +19,8 @@ It ships as a Python package (`uv` / `pipx` / `pip`) and as a standalone Windows
 
 ## Goals
 
-- **Discover fast.** One scan yields every listening TCP port with its PID, process
-  name, owner, and CPU usage.
+- **Discover fast.** One scan yields every listening TCP port (UDP on request) with its PID,
+  process name, owner, and CPU usage.
 - **Resolve correctly.** A port maps to the actual owning process, including the case
   where several PIDs share one port.
 - **Make killing one keystroke.** Pick a row in the TUI, confirm, and the port is free —
@@ -37,7 +37,9 @@ It ships as a Python package (`uv` / `pipx` / `pip`) and as a standalone Windows
 
 - **Not a process manager.** No supervision, restarting, monitoring, or resource limits.
   It kills a thing and exits.
-- **No UDP.** The scan is `kind="tcp"` only; UDP listeners are not listed or killed.
+- **No UDP by default.** The scan is `kind="tcp"` unless `--protocol udp|all` is passed;
+  UDP is opt-in because a merged list gets noisy fast, and UDP has no listening state, so a
+  socket with a peer address is a client rather than a listener.
 - **Not remote.** Only the local machine is inspected (`psutil.net_connections`); there
   is no SSH/agent mode for another host.
 - **No privilege escalation.** If killing a process needs admin/root, `pkport` reports
@@ -74,11 +76,15 @@ It ships as a Python package (`uv` / `pipx` / `pip`) and as a standalone Windows
 11. **Free a port before starting something.** A restart loop kills the holder and then waits
     for the socket to actually clear (`pkport --wait 8000 --timeout 30`) rather than assuming
     the kill was enough and racing the release.
+12. **Find what's on a UDP port.** A DNS resolver on 53, mDNS on 5353 or a game server holds a
+    UDP port with no connection state to inspect; `pkport --protocol udp` lists it with the same
+    columns, and `--protocol all` shows a TCP and a UDP owner of one port number as two rows.
 
 ## Success Criteria
 
 - A port's PID and process name resolve correctly for every listening TCP socket the OS
-  will report to the current user.
+  will report to the current user — and, with `--protocol udp|all`, for every bound UDP
+  socket, with a port held over both protocols shown as two distinct rows.
 - Kills are confirmed before they happen (unless `-y`), and system-level processes are
   never terminated — including when a PID is recycled between scan and kill.
 - A blocked attribute (`AccessDenied`, `NoSuchProcess`) degrades to `?` or a warning
