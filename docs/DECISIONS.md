@@ -596,3 +596,44 @@ escapes; the data does not.
 the width its column was padded to, so a hostile name cannot pull the columns left of it
 inward — and `?` leaves a visible mark that something was there, where stripping would
 silently rewrite the name into one that reads as legitimate.
+
+## 2026-12-17 — UDP comes in behind `--protocol`, and a port number is no longer an identity
+
+UDP ports are the ones that feel stuck because there is nothing to inspect: no connection
+state, no `CONN_LISTEN`. #30 adds them, opt-in — `--protocol tcp|udp|all`, default `tcp` —
+because a merged list gets noisy fast: a browser alone opens dozens of UDP sockets. The
+default scan and every default output stay byte-identical to before.
+
+**"Listening" for UDP means having no peer.** psutil reports every UDP socket as `NONE`, so
+the `CONN_LISTEN` filter cannot apply. The filter is `raddr` instead: a UDP socket with a
+remote address is a client that got an ephemeral local port, not a listener. What is left is
+the socket really waiting for datagrams. The same rule is in the lsof fallback, where a
+connected UDP socket prints its peer after `->`.
+
+**A port number is not an identity.** tcp/8080 and udp/8080 can be held by two different
+processes at once, so a `PortRow` carries its `protocol` and the scan keys rows on
+`(protocol, port)` instead of the number alone. That is the collision #30 warned about:
+rows merge only when both the number and the protocol match. `group_by_process()` keys on
+`(pid set, protocol)` for the same reason — a grouped row lists port numbers, and one number
+over two protocols is two sinks. `sort_rows()` breaks a port tie by protocol, tcp first, so
+the order is deterministic.
+
+**Where the protocol is shown.** Only when the scan covers both: with `--protocol all` the
+table gains a `PROTO` column and `--json` gains a `protocol` field. With `--protocol udp`
+every row is UDP by construction, so the columns stay exactly the TCP ones and the payload
+keeps its documented shape; the banner says "Listening UDP ports". That keeps the default
+TCP-only listing, and the JSON schema that pins it, untouched.
+
+**Acting on a port takes one protocol.** `--kill PORT` and `--wait PORT` resolve one row, so
+`--protocol all` is a usage error there — with two protocols on one number, which process to
+terminate is not a guess pkport should make. `--protocol tcp` (the default) and `--protocol
+udp` both work for kill and wait; the wait poll and its bind-probe fallback follow the
+protocol too, since a UDP listener holds a datagram socket a stream bind would not see.
+
+**Smaller pieces.** The macOS lsof fallback runs once per protocol for `all`, because
+`-sTCP:LISTEN` has no UDP meaning. Docker annotation is skipped on UDP rows: `docker ps` maps
+published TCP ports, and a UDP row on the same number is someone else. The `/` query also
+matches the protocol, so `udp` narrows an `all` listing.
+
+The kill flow keeps the same exit codes and reuses `kill_row()` unchanged, since a PID is a
+PID and a scan just finds them by a different socket type.

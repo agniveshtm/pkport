@@ -349,3 +349,19 @@
   the `shutil.which` gate is gone and the spawn's own lookup is the only resolution, so there
   is no check whose answer could disagree with what runs. A host without lsof now fails as a
   `FileNotFoundError` in the same silence.
+
+## 2026-12-17
+
+- Implemented #30: UDP sockets behind `--protocol tcp|udp|all`, default `tcp`. UDP has no
+  listening state, so the filter is the peer address — a UDP socket with a `raddr` is a client
+  on an ephemeral port, and what is left is the bound listener. A `PortRow` now carries its
+  protocol and the scan keys on `(protocol, port)`, so a TCP and a UDP owner of one port
+  number stay two rows instead of merging; `group_by_process()` keys on `(pid set, protocol)`
+  for the same reason and `sort_rows()` breaks a port tie tcp-first.
+- With `all` the table gains a `PROTO` column and `--json` a `protocol` field; with `udp` the
+  columns stay the TCP ones and the payload keeps its shape, per the issue's "same columns".
+  `--kill` and `--wait` take one protocol — `--protocol all` is a usage error — and the wait
+  poll and bind-probe fallback follow the protocol. lsof runs `-iUDP` per protocol for `all`,
+  skipping `->` connected sockets; Docker annotations stay on TCP rows only. 216 -> 241 tests,
+  and verified against a real TCP and UDP socket bound to one port: `-l` lists one row,
+  `--protocol all` lists two with the PROTO column, and the `-k --protocol all` check exits 2.

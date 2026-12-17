@@ -52,11 +52,11 @@ and can never fail the scan.
 
 ```mermaid
 flowchart TD
-    conns["psutil.net_connections(kind='tcp')"] --> denied{"AccessDenied?"}
-    denied -->|no| listen["filter status == CONN_LISTEN"]
-    denied -->|yes| lsof["lsof -nP -iTCP -sTCP:LISTEN -F pn, and flag the scan partial"]
+    conns["psutil.net_connections(kind=protocol)"] --> denied{"AccessDenied?"}
+    denied -->|no| listen["keep CONN_LISTEN (tcp), or no peer address (udp)"]
+    denied -->|yes| lsof["lsof -iTCP -sTCP:LISTEN / -iUDP -F pn, and flag the scan partial"]
     lsof --> listen
-    listen --> group["group by laddr.port into PortRow"]
+    listen --> group["group by (protocol, port) into PortRow"]
     group --> procs["one psutil.Process per PID, from a ProcCache kept across scans"]
     procs --> cpu["CPU pass: prime unseen PIDs, sleep only if any were primed, then sample"]
     cpu --> agg["row.cpu = sum of readable samples, else None"]
@@ -126,6 +126,7 @@ sequenceDiagram
 @dataclass
 class PortRow:
     port: int
+    protocol: str = "tcp"  # "tcp" or "udp"; a row's identity is (protocol, port)
     pids: set[int]
     names: set[str]
     paths: set[str]        # only populated when the PATH column is requested
@@ -138,6 +139,7 @@ class ProcessRow:
     """Every port held by the same set of processes — the grouped view's row."""
     pids: set[int]
     ports: set[int]
+    protocol: str = "tcp"
     names: set[str]
     paths: set[str]
     users: set[str]
@@ -146,6 +148,13 @@ class ProcessRow:
 
 Sets, not scalars, because one port can be listened on by several PIDs (SO_REUSEPORT,
 IPv4/IPv6 dual binds, forked workers). Rendering joins them with `, `.
+
+`protocol` is part of the identity for the same reason: tcp/8080 and udp/8080 can be held by
+two different processes at once, so a collision is two rows and never one merged row. The
+grouped view keys on `(pid set, protocol)` for the same reason — a grouped row lists port
+numbers, and one number over two protocols is two sinks. The scan reads TCP only unless
+`--protocol` asks for `udp` or `all`; UDP has no listening state, so a socket with a peer
+address is a client on an ephemeral port and is dropped, leaving the bound ones.
 
 `ProcessRow` is a *view* over the same scan, not a second scan: `group_by_process()` pivots
 a `list[PortRow]` into one row per process, so toggling the grouped view costs nothing.
@@ -159,9 +168,10 @@ stay unselectable, exactly as they were in the flat view.
 ## Rendering: one column spec per view
 
 `COLUMNS` is a tuple of `(header, width, align)`; `PATH_COLUMN` is appended when paths
-are shown, and `GROUPED_COLUMNS` swaps the first column for a wider `PORTS` cell when the
-grouped view is on. `format_header()` and `format_row()` both render through
-`_format_cells()` against one of those specs, so a header cannot drift from its rows.
+are shown, `PROTO_COLUMN` is inserted after the port column only when the scan covers both
+protocols (`--protocol all`), and `GROUPED_COLUMNS` swaps the first column for a wider
+`PORTS` cell when the grouped view is on. `format_header()` and `format_row()` both render
+through `_format_cells()` against one of those specs, so a header cannot drift from its rows.
 Adding a column takes two edits — an entry in the spec and a matching value in `_cells()` —
 and because `_format_cells()` zips the cells against the spec, a mismatch truncates the
 extra column silently instead of raising. A width of `0` means "as wide as the content"
@@ -172,8 +182,9 @@ they are rendering. The ports cell is built against its own column width: it dro
 into a `+N` remainder until the cell fits, so a long list can never push the row out of
 line, and the confirmation prompt still names every port.
 
-Current order: `PORT`/`PORTS`, `PID`, `PROCESS`, `USER`, `CPU` (+ `PATH` behind `p`). `CPU`
-is right-aligned so percentages line up; the rest are left-aligned.
+Current order: `PORT`/`PORTS`, `PROTO` (only for `--protocol all`), `PID`, `PROCESS`,
+`USER`, `CPU` (+ `PATH` behind `p`). `CPU` is right-aligned so percentages line up; the
+rest are left-aligned.
 
 ## The interactive picker
 

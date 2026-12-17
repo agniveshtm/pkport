@@ -49,6 +49,7 @@ from pkport.main import (
     _belongs_to_project,
     _lsof_path,
     _parse_lsof_sockets,
+    _empty_scan_message,
     _port_is_listening,
     _matches_query,
     _search_box_tokens,
@@ -99,12 +100,18 @@ def _reset_scan_partial():
     module._LAST_SCAN_PARTIAL = False
 
 
-def _conn(port, pid, status=None):
+def _conn(port, pid, status=None, raddr=()):
     return SimpleNamespace(
         status=status if status is not None else psutil.CONN_LISTEN,
         laddr=SimpleNamespace(port=port),
+        raddr=raddr,
         pid=pid,
     )
+
+
+def _udp_conn(port, pid, raddr=()):
+    """A UDP socket: no listening state, so the peer address is the only signal there is."""
+    return _conn(port, pid, status=psutil.CONN_NONE, raddr=raddr)
 
 
 class _FakeProcess:
@@ -767,7 +774,7 @@ def test_list_plain_with_paths(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}, paths={r"C:\node.exe"}),
         PortRow(port=8080, pids={123}, names={"python"}, paths={r"C:\python.exe"}),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -784,7 +791,7 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
     rows = [
         PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=1.5),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -799,7 +806,7 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
 
 def test_list_plain_header_matches_row_width(monkeypatch):
     rows = [PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=99.9)]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -1036,7 +1043,7 @@ def test_version_falls_back_when_metadata_is_missing(monkeypatch):
 def test_cli_bare_non_tty(monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: [])
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": [])
 
     result = CliRunner().invoke(main, [])
 
@@ -1049,7 +1056,7 @@ def test_cli_list_flag(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}),
         PortRow(port=8080, pids={123}, names={"python"}),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
 
     result = CliRunner().invoke(main, ["--list"])
 
@@ -1303,7 +1310,7 @@ def test_interactive_tui_without_resolvable_pids_does_not_crash(monkeypatch):
         PortRow(port=3000, names=set()),
         PortRow(port=8080, names=set()),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None: rows)
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
     lines = []
     monkeypatch.setattr(
         "pkport.main.click.echo", lambda msg="", **kwargs: lines.append(msg)
@@ -1718,21 +1725,22 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
     fresh = initial + [PortRow(port=9999, pids={222}, names={"newproc"})]
     scans = {"n": 0}
 
-    def fake_collect(collect_paths=False, cache=None):
+    def fake_collect(collect_paths=False, cache=None, protocol="tcp"):
         scans["n"] += 1
         return initial if scans["n"] == 1 else fresh
 
     picks = {"n": 0}
 
     def fake_select(
-        rows, rescan=None, refresh_cpu=None, project=None, show_paths=False, sort="port"
+        rows, rescan=None, refresh_cpu=None, project=None, show_paths=False, sort="port",
+        show_protocol=False,
     ):
         picks["n"] += 1
         return CUSTOM_PORT_REQUEST if picks["n"] == 1 else None
 
     captured = {}
 
-    def fake_resolve(rows, port):
+    def fake_resolve(rows, port, protocol="tcp"):
         captured["rows"] = rows
         return None
 
@@ -2971,3 +2979,327 @@ def test_wait_times_out_when_the_socket_table_is_denied(monkeypatch):
         sock.close()
 
     _check(code == EXIT_TIMEOUT, f"expected EXIT_TIMEOUT through the fallback, got: {code}")
+
+
+# --- UDP and --protocol ---
+
+
+def test_default_scan_asks_for_tcp_only(monkeypatch):
+    kinds = []
+
+    def net_connections(kind="tcp"):
+        kinds.append(kind)
+        return [_conn(8080, 123)]
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", net_connections)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+
+    rows = collect_listening_ports()
+
+    _check(kinds == ["tcp"], f"expected one tcp lookup, got: {kinds!r}")
+    _check([row.protocol for row in rows] == ["tcp"], f"expected a tcp row, got: {rows!r}")
+
+
+def test_protocol_udp_lists_unconnected_udp_sockets(monkeypatch):
+    def net_connections(kind="tcp"):
+        if kind == "udp":
+            return [_udp_conn(5353, 77)]
+        return [_conn(8080, 123)]  # a TCP listener must not leak into a udp scan
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", net_connections)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+
+    rows = collect_listening_ports(protocol="udp")
+
+    _check(
+        [(row.protocol, row.port) for row in rows] == [("udp", 5353)],
+        f"expected one udp row on 5353, got: {rows!r}",
+    )
+    _check(rows[0].pids == {77}, f"expected pid 77, got: {rows[0].pids!r}")
+    _check(rows[0].names == {"proc-77"}, f"expected the name read through psutil: {rows[0]!r}")
+
+
+def test_connected_udp_sockets_are_clients_not_listeners(monkeypatch):
+    def net_connections(kind="tcp"):
+        return [
+            _udp_conn(5353, 77),
+            _udp_conn(51000, 88, raddr=("1.1.1.1", 53)),
+        ]
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", net_connections)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+
+    rows = collect_listening_ports(protocol="udp")
+
+    _check(
+        [row.port for row in rows] == [5353],
+        f"a UDP socket with a peer is a client on an ephemeral port, got: {rows!r}",
+    )
+
+
+def test_protocol_all_keeps_a_collision_as_two_rows(monkeypatch):
+    def net_connections(kind="tcp"):
+        if kind == "udp":
+            return [_udp_conn(8080, 456)]
+        return [_conn(8080, 123)]
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", net_connections)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+
+    rows = collect_listening_ports(protocol="all")
+
+    _check(
+        [(row.protocol, row.port) for row in rows] == [("tcp", 8080), ("udp", 8080)],
+        f"expected tcp then udp on 8080, got: {[(r.protocol, r.port) for r in rows]!r}",
+    )
+    _check(
+        rows[0].pids == {123} and rows[1].pids == {456},
+        f"the two owners must not merge: {[r.pids for r in rows]!r}",
+    )
+
+
+def test_the_proto_column_appears_only_when_both_protocols_are_scanned():
+    plain = format_header()
+    _check("PROTO" not in plain, f"a tcp-only header must not grow a column: {plain!r}")
+
+    header = click.unstyle(format_header(show_protocol=True))
+    _check("PROTO" in header, f"expected a PROTO column, got: {header!r}")
+    row = PortRow(port=8080, pids={123}, names={"node"}, users={"agniv"}, cpu=0.0)
+    line = format_row(row, show_protocol=True)
+    _check(len(header) == len(line), f"header and row widths differ: {header!r} vs {line!r}")
+
+
+def test_the_proto_cell_shows_the_rows_protocol():
+    tcp_row = PortRow(port=8080, pids={1}, names={"a"}, users={"u"}, cpu=0.0)
+    udp_row = PortRow(port=8080, protocol="udp", pids={2}, names={"b"}, users={"u"}, cpu=0.0)
+
+    _check(format_row(tcp_row, show_protocol=True).split()[1] == "tcp", "expected tcp in PROTO")
+    _check(format_row(udp_row, show_protocol=True).split()[1] == "udp", "expected udp in PROTO")
+
+
+def test_json_carries_protocol_only_when_both_protocols_are_scanned():
+    row = PortRow(port=8080, protocol="udp", pids={1})
+
+    _check(
+        "protocol" not in row_payload(row),
+        "a tcp-only or udp-only listing has no collision to disambiguate",
+    )
+    _check(
+        row_payload(row, show_protocol=True)["protocol"] == "udp",
+        f"expected protocol in the mixed listing payload: {row_payload(row, show_protocol=True)!r}",
+    )
+
+
+def test_group_by_process_keeps_protocols_apart():
+    rows = [
+        PortRow(port=8080, protocol="tcp", pids={1}, names={"node"}),
+        PortRow(port=8080, protocol="udp", pids={1}, names={"node"}),
+    ]
+
+    grouped = group_by_process(rows)
+
+    _check(
+        [(group.protocol, sorted(group.ports)) for group in grouped]
+        == [("tcp", [8080]), ("udp", [8080])],
+        f"a grouped row lists port numbers, so the protocols stay two rows: {grouped!r}",
+    )
+
+
+def test_sort_ties_break_tcp_before_udp():
+    rows = [
+        PortRow(port=8080, protocol="udp", pids={2}),
+        PortRow(port=8080, protocol="tcp", pids={1}),
+    ]
+
+    ordered = sort_rows(rows, "port")
+
+    _check(
+        [row.protocol for row in ordered] == ["tcp", "udp"],
+        f"expected tcp before udp on one port number, got: {[r.protocol for r in ordered]!r}",
+    )
+
+
+def test_matches_query_finds_the_protocol():
+    tcp_row = PortRow(port=8080, pids={1}, names={"node"})
+    udp_row = PortRow(port=5353, protocol="udp", pids={2}, names={"node"})
+
+    _check(_matches_query(udp_row, "udp") is True, "expected 'udp' to find a udp row")
+    _check(_matches_query(tcp_row, "udp") is False, "expected 'udp' not to find a tcp row")
+
+
+def test_lsof_asks_udp_without_the_tcp_listen_filter(monkeypatch):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="p55\nn*:5353\n")
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
+    monkeypatch.setattr("pkport.main.subprocess.run", fake_run)
+    monkeypatch.setattr("pkport.main.psutil.Process", _FakeProcess)
+
+    rows = collect_listening_ports(protocol="udp")
+
+    _check(len(calls) == 1, f"expected one lsof call, got: {calls!r}")
+    _check(
+        calls[0][:3] == ["lsof", "-nP", "-iUDP"],
+        f"expected the UDP selector, got: {calls[0]!r}",
+    )
+    _check(
+        "-sTCP:LISTEN" not in calls[0],
+        f"the TCP listener filter does not apply to UDP, got: {calls[0]!r}",
+    )
+    _check(
+        [(row.protocol, row.port, row.pids) for row in rows] == [("udp", 5353, {55})],
+        f"expected one udp row, got: {rows!r}",
+    )
+
+
+def test_lsof_all_runs_once_per_protocol(monkeypatch):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", _table_refused)
+    monkeypatch.setattr("pkport.main.subprocess.run", fake_run)
+
+    collect_listening_ports(protocol="all")
+
+    _check(len(calls) == 2, f"expected one call per protocol, got: {calls!r}")
+    _check("-iTCP" in calls[0] and "-iUDP" in calls[1], f"expected tcp then udp: {calls!r}")
+
+
+def test_parse_lsof_sockets_skips_a_connected_udp_socket():
+    stdout = "p55\nn*:5353\nn*:51000->1.1.1.1:53\n"
+
+    sockets = _parse_lsof_sockets(stdout, "udp")
+
+    _check(sockets == [(5353, 55)], f"expected only the unconnected socket, got: {sockets!r}")
+
+
+def test_containers_are_not_annotated_onto_a_udp_row(monkeypatch):
+    rows = [
+        PortRow(port=5432, protocol="tcp", pids={1}, names={"com.docker.backend"}),
+        PortRow(port=5432, protocol="udp", pids={2}, names={"com.docker.backend"}),
+    ]
+    monkeypatch.setattr("pkport.main.docker_containers", lambda: {5432: "db"})
+
+    annotate_containers(rows)
+
+    _check(rows[0].containers == {"db"}, f"expected the tcp row annotated: {rows[0]!r}")
+    _check(
+        rows[1].containers == set(),
+        "Docker publishes TCP ports; the same number on UDP is someone else",
+    )
+
+
+def test_port_is_listening_reads_udp_when_asked(monkeypatch):
+    seen = []
+
+    def net_connections(kind="tcp"):
+        seen.append(kind)
+        return [_udp_conn(5353, 77)] if kind == "udp" else []
+
+    monkeypatch.setattr("pkport.main.psutil.net_connections", net_connections)
+
+    _check(_port_is_listening(5353, "udp") is True, "expected the udp listener to be seen")
+    _check(_port_is_listening(5353, "tcp") is False, "expected no tcp listener on the port")
+    _check(seen == ["udp", "tcp"], f"expected one lookup per protocol, got: {seen!r}")
+
+
+def test_wait_polls_the_selected_protocol(monkeypatch):
+    seen = []
+
+    def is_listening(port, protocol="tcp"):
+        seen.append((port, protocol))
+        return False
+
+    monkeypatch.setattr("pkport.main._port_is_listening", is_listening)
+
+    code = wait_for_port(5353, protocol="udp")
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(seen == [(5353, "udp")], f"expected the udp poll, got: {seen!r}")
+
+
+def test_resolve_port_names_the_protocol_it_looked_for(monkeypatch):
+    messages = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: messages.append(msg))
+
+    row = resolve_port([], 5353, "udp")
+
+    _check(row is None, "expected no row")
+    _check(
+        any("no UDP process is listening" in message for message in messages),
+        f"expected the udp wording, got: {messages!r}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("protocol", "expected"),
+    [
+        ("tcp", "No TCP ports are being listened on."),
+        ("udp", "No UDP ports are being listened on."),
+        ("all", "No TCP and UDP ports are being listened on."),
+    ],
+)
+def test_the_empty_message_names_the_protocol(protocol, expected):
+    _check(
+        _empty_scan_message(protocol) == expected,
+        f"{protocol!r} -> {_empty_scan_message(protocol)!r}, expected {expected!r}",
+    )
+
+
+def test_list_plain_udp_keeps_the_same_columns(monkeypatch):
+    rows = [PortRow(port=5353, protocol="udp", pids={7}, names={"dns"}, users={"u"}, cpu=0.0)]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **kwargs: rows)
+    lines = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+
+    list_plain(protocol="udp")
+
+    header = click.unstyle(lines[0])
+    _check("PROTO" not in header, f"the udp listing keeps the tcp columns: {header!r}")
+    _check("5353" in lines[1], f"expected the udp row, got: {lines!r}")
+
+
+def test_list_plain_json_for_all_protocol_includes_protocol(monkeypatch, capsys):
+    rows = [
+        PortRow(port=8080, protocol="tcp", pids={1}, names={"a"}, users={"u"}, cpu=0.0),
+        PortRow(port=8080, protocol="udp", pids={2}, names={"b"}, users={"u"}, cpu=0.0),
+    ]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **kwargs: rows)
+
+    list_plain(as_json=True, protocol="all")
+
+    payload = json.loads(capsys.readouterr().out)
+    _check(
+        [(item["port"], item["protocol"]) for item in payload] == [(8080, "tcp"), (8080, "udp")],
+        f"expected both protocols on the wire, got: {payload!r}",
+    )
+
+
+def test_cli_protocol_udp_is_passed_to_the_scan(monkeypatch):
+    seen = {}
+
+    def fake_collect(collect_paths=False, cache=None, protocol="tcp"):
+        seen["protocol"] = protocol
+        return []
+
+    monkeypatch.setattr("pkport.main.collect_listening_ports", fake_collect)
+
+    result = CliRunner().invoke(main, ["-l", "--protocol", "udp"])
+
+    _check(result.exit_code == 0, f"expected exit 0, got: {result.exit_code} {result.output!r}")
+    _check(seen.get("protocol") == "udp", f"expected a udp scan, got: {seen!r}")
+    _check("Listening UDP ports" in result.output, f"expected the udp banner: {result.output!r}")
+
+
+@pytest.mark.parametrize("args", [["-k", "8080", "--protocol", "all"], ["--wait", "8080", "--protocol", "all"]])
+def test_cli_rejects_protocol_all_where_one_protocol_is_needed(args):
+    result = CliRunner().invoke(main, args)
+
+    _check(result.exit_code == 2, f"expected a usage error, got {result.exit_code}")
+    _check("one protocol" in result.output, f"expected an explanation, got: {result.output!r}")
