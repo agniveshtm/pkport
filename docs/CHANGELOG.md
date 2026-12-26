@@ -9,6 +9,11 @@ and `pkport.exe`.
 
 ### Added
 
+- `ruff` (lint and format check) and `pyright` now gate CI before the test suite and are
+  available locally through `make lint`. Both sit in the `dev` dependency group, so the locked
+  versions are what contributors and CI run. Ruff is configured at 100 columns with an explicit
+  rule set in `pyproject.toml`, and the code was fixed and formatted once so the gate starts
+  green — style and type problems fail the build instead of the review. Added for #32.
 - An optional `config.toml` (`$XDG_CONFIG_HOME/pkport/config.toml`, else
   `~/.config/pkport/config.toml`) protects ports and processes from being killed:
   `protect_ports = [5432]` and `protect_processes = ["postgres"]`. A matching row is refused

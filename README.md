@@ -54,7 +54,7 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 pkport/
 ├── .github/
 │   └── workflows/
-│       ├── test.yml              # CI: pytest matrix (ubuntu/windows/macos)
+│       ├── test.yml              # CI: lint + type check, then the pytest matrix (3 OSes)
 │       └── release.yml           # CD: sdist/wheel + Windows .exe on v* tags
 ├── docs/
 │   ├── PRD.md                    # What is being built, for whom, and what is out of scope
@@ -68,9 +68,9 @@ pkport/
 │       ├── main.py               # CLI entry point, port collection, kill logic
 │       └── ui.py                 # Banner, TUI styling, shared UI helpers
 ├── tests/
-│   └── test_main.py              # 40 unit + CLI + TUI tests (psutil mocked)
+│   └── test_main.py              # unit + CLI + TUI tests (psutil mocked)
 ├── .python-version               # Python 3.12
-├── Makefile                      # make test → pytest
+├── Makefile                      # make test → pytest, make lint → ruff + pyright
 ├── pyproject.toml                # Project metadata + uv_build backend
 └── uv.lock                       # Locked dependency graph
 ```
@@ -101,7 +101,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | CLI          | [Click](https://click.palletsprojects.com/)  |
 | Process info | [psutil](https://github.com/giampaolo/psutil) |
 | Interactive  | [questionary](https://questionary.readthedocs.io/) / [prompt_toolkit](https://python-prompt-toolkit.readthedocs.io/) |
-| Testing      | pytest                                       |
+| Testing      | pytest, ruff, pyright                        |
 | Packaging    | uv / uv_build / PyInstaller                  |
 
 ## Keybindings & Commands
@@ -280,7 +280,9 @@ protected; malformed, a warning goes to stderr and pkport runs with no protectio
 
 ## Benchmark
 
-Run the test suite with `make test` (or `uv run pytest tests/`):
+Run the test suite with `make test` (or `uv run pytest tests/`). `make lint` runs the same two
+gates as CI before the tests: `ruff check` + `ruff format --check` at 100 columns, then
+`pyright` over `src` and `tests`. Sample output:
 
 ```
 ============================================ test session starts ============================================

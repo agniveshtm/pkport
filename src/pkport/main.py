@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import socket
+
 # bandit flags any subprocess import; the one call below has a fixed argv and no shell
 import subprocess  # nosec B404
 import sys
@@ -12,7 +13,8 @@ from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
 from time import monotonic, sleep
-from typing import TypeVar, cast
+from typing import cast
+
 import click
 import psutil
 import questionary
@@ -25,6 +27,7 @@ from prompt_toolkit.layout.containers import to_container
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.widgets import Frame
 from questionary.prompts.common import InquirerControl
+
 from pkport.ui import HINT, STYLE, print_banner, print_cancelled
 
 
@@ -91,9 +94,7 @@ def _matches_query(row: Row, query: str) -> bool:
     return any(needle in field.lower() for field in fields)
 
 
-def row_payload(
-    row: PortRow, show_paths: bool = False, show_protocol: bool = False
-) -> dict:
+def row_payload(row: PortRow, show_paths: bool = False, show_protocol: bool = False) -> dict:
     """The machine-readable form of a row.
 
     Built from the model, never from the table: column order, widths and the ⚠ marker are
@@ -221,12 +222,29 @@ CUSTOM_PORT_REQUEST = CustomPortRequest()
 # Names of kernel/system-level processes; killing them can crash or destabilize the OS.
 SYSTEM_PROCESS_NAMES = {
     # Windows kernel and critical services
-    "system", "system idle process", "secure system", "registry", "memcompression",
-    "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
-    "services.exe", "lsass.exe", "lsm.exe", "svchost.exe",
-    "fontdrvhost.exe", "spoolsv.exe", "sihost.exe", "taskhostw.exe",
+    "system",
+    "system idle process",
+    "secure system",
+    "registry",
+    "memcompression",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsm.exe",
+    "svchost.exe",
+    "fontdrvhost.exe",
+    "spoolsv.exe",
+    "sihost.exe",
+    "taskhostw.exe",
     # Unix init/supervisors
-    "init", "systemd", "systemd-resolved", "launchd", "kernel_task",
+    "init",
+    "systemd",
+    "systemd-resolved",
+    "launchd",
+    "kernel_task",
 }
 
 # Windows reserves low PIDs for kernel/system processes (e.g. "System" is PID 4);
@@ -265,7 +283,10 @@ def _config_problem(path: Path, problem: str) -> None:
 
 
 def _read_protection(path: Path) -> UserProtection:
-    """Parse one config file. Missing protects nothing silently; malformed protects nothing loudly."""
+    """Parse one config file.
+
+    Missing protects nothing silently; malformed protects nothing loudly.
+    """
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -281,7 +302,8 @@ def _read_protection(path: Path) -> UserProtection:
     ports = table.get("protect_ports", [])
     processes = table.get("protect_processes", [])
     if not isinstance(ports, list) or not all(
-        isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 for port in ports
+        isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
+        for port in ports
     ):
         _config_problem(path, "protect_ports must be a list of port numbers between 1 and 65535")
         return UserProtection()
@@ -302,6 +324,7 @@ def protection() -> UserProtection:
     if _PROTECTION is None:
         _PROTECTION = _read_protection(config_file())
     return _PROTECTION
+
 
 # Processes that front a container's published port. psutil reports the proxy, not the
 # workload, so the useful answer — which container — has to come from Docker itself.
@@ -369,9 +392,6 @@ def prompt_custom_port() -> int | None:
     return int(value) if value is not None else None
 
 
-_T = TypeVar("_T")
-_RowT = TypeVar("_RowT", bound=Row)
-
 # The orders the listing and the picker can start in.
 SORT_KEYS = ("port", "cpu", "name")
 
@@ -385,7 +405,7 @@ def _protocol_list(protocol: str) -> tuple[str, ...]:
     return ("tcp", "udp") if protocol == "all" else (protocol,)
 
 
-def sort_rows(rows: Sequence[_RowT], key: str = "port") -> list[_RowT]:
+def sort_rows[T: Row](rows: Sequence[T], key: str = "port") -> list[T]:
     """Order rows for display.
 
     `cpu` is descending, and an unreadable sample sorts last rather than as zero — otherwise a
@@ -394,12 +414,12 @@ def sort_rows(rows: Sequence[_RowT], key: str = "port") -> list[_RowT]:
     and keeps tcp before udp when one port number has both.
     """
 
-    def port_key(row: _RowT) -> tuple[int, str]:
+    def port_key(row: T) -> tuple[int, str]:
         return (min(row_ports(row)), cast(PortRow | ProcessRow, row).protocol)
 
     if key == "cpu":
 
-        def cpu_key(row: _RowT) -> tuple[int, float, tuple[int, str]]:
+        def cpu_key(row: T) -> tuple[int, float, tuple[int, str]]:
             if row.cpu is None:
                 return (1, 0.0, port_key(row))
             return (0, -row.cpu, port_key(row))
@@ -415,7 +435,7 @@ def sort_rows(rows: Sequence[_RowT], key: str = "port") -> list[_RowT]:
     return sorted(rows, key=port_key)
 
 
-def _safe_attr(read: Callable[[], _T]) -> _T | None:
+def _safe_attr[T](read: Callable[[], T]) -> T | None:
     """Read a process attribute that may be blocked by the OS."""
     try:
         return read()
@@ -557,7 +577,7 @@ PARTIAL_SCAN_NOTE = (
 
 
 def _protocol_label(protocol: str) -> str:
-    """"TCP", "UDP" or "TCP and UDP" — how a sentence names the selected sockets."""
+    """ "TCP", "UDP" or "TCP and UDP" — how a sentence names the selected sockets."""
     return "TCP and UDP" if protocol == "all" else protocol.upper()
 
 
@@ -913,7 +933,8 @@ def kill_row(row: Row) -> KillResult:
             suffix += f"; {refused} system-level process(es) not killed"
         if user_refused:
             suffix += f"; {user_refused} protected by your config, not killed"
-        message = f"Killed PID {', '.join(map(str, killed))} ({names}) on {ports_label(row).lower()}{suffix}"
+        where = ports_label(row).lower()
+        message = f"Killed PID {', '.join(map(str, killed))} ({names}) on {where}{suffix}"
     elif stalled:
         message = f"{ports_label(row)}: {stalled} process(es) still running after terminate()"
     elif refused or user_refused:
@@ -1036,7 +1057,9 @@ def _format_cells(
     cells: list[str], show_paths: bool, grouped: bool = False, show_protocol: bool = False
 ) -> str:
     padded = []
-    for cell, (_, width, align) in zip(cells, _columns(show_paths, grouped, show_protocol)):
+    for cell, (_, width, align) in zip(
+        cells, _columns(show_paths, grouped, show_protocol), strict=False
+    ):
         if width <= 0:
             padded.append(cell)
         else:
@@ -1300,8 +1323,8 @@ def select_row(
     )
     layout_root = question.application.layout.container
     if isinstance(layout_root, HSplit):
-        # to_container(): Frame is a widget wrapper, and the layout tree calls reset()/write_to_screen()
-        # on whatever it holds, so the raw object raises AttributeError
+        # to_container(): Frame is a widget wrapper, and the layout tree calls
+        # reset()/write_to_screen() on whatever it holds, so the raw object raises AttributeError
         layout_root.children.insert(1, to_container(search_box))
 
     bindings = cast(KeyBindings, question.application.key_bindings)
@@ -1626,7 +1649,9 @@ def resolve_port(rows: Sequence[Row], port: int, protocol: str = "tcp") -> Row |
         )
         return None
     if not row.pids:
-        click.echo(click.style(f"Port {port}: listening, but no process could be identified", fg="yellow"))
+        click.echo(
+            click.style(f"Port {port}: listening, but no process could be identified", fg="yellow")
+        )
         return None
     return row
 
@@ -1766,9 +1791,7 @@ def list_plain(
     rows = sort_rows(rows, sort)
     if as_json:
         click.echo(
-            json.dumps(
-                [row_payload(row, show_paths, show_protocol) for row in rows], indent=2
-            )
+            json.dumps([row_payload(row, show_paths, show_protocol) for row in rows], indent=2)
         )
         return
     print_rows(rows, show_paths, note, show_protocol)
@@ -1896,7 +1919,11 @@ def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
         return EXIT_BLOCKED
     if not assume_yes:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
-            click.echo(click.style(f"Port {port}: confirmation needs a terminal; use -y to bypass", fg="yellow"))
+            click.echo(
+                click.style(
+                    f"Port {port}: confirmation needs a terminal; use -y to bypass", fg="yellow"
+                )
+            )
             return EXIT_BLOCKED
         if confirm_kill([row]) is not True:
             print_cancelled()
@@ -1911,7 +1938,9 @@ def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
 )
 @click.version_option(version=_version(), prog_name="pkport")
 @click.option(
-    "--list", "-l", "list_",
+    "--list",
+    "-l",
+    "list_",
     is_flag=True,
     help="List all listening TCP ports with their owning process.",
 )
@@ -1957,14 +1986,24 @@ def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
     help="Give up waiting after N seconds (with --wait); exits 3.",
 )
 @click.option(
-    "--kill", "-k",
+    "--kill",
+    "-k",
     type=click.IntRange(1, 65535),
     help="Kill the TCP process listening on PORT.",
 )
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
 @click.pass_context
 def main(
-    ctx, list_, kill, yes, filter_cwd, paths, as_json, sort_key, wait_port, wait_timeout,
+    ctx,
+    list_,
+    kill,
+    yes,
+    filter_cwd,
+    paths,
+    as_json,
+    sort_key,
+    wait_port,
+    wait_timeout,
     protocol,
 ):
     """Discover and kill dev server ports"""
@@ -1997,7 +2036,10 @@ def main(
     if kill is not None:
         ctx.exit(kill_port_flow(kill, yes, protocol=protocol))
     run(
-        "Discover and kill dev server ports", project=project, show_paths=paths, sort=sort_key,
+        "Discover and kill dev server ports",
+        project=project,
+        show_paths=paths,
+        sort=sort_key,
         protocol=protocol,
     )
 

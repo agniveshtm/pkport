@@ -16,12 +16,32 @@ pkport = "pkport.main:main"
 [dependency-groups]
 dev = [
     "pyinstaller>=6.21.0",
+    "pyright>=1.1.414",
     "pytest>=8.0.0",
     # locked here as well as pinned in [build-system] so the backend that builds the
     # published wheel is the one uv.lock records, and --no-build-isolation can find it
+    "ruff>=0.17.8",
     "uv_build==0.11.33",
 ]
 
 [build-system]
 requires = ["uv_build==0.11.33"]
 build-backend = "uv_build"
+
+[tool.ruff]
+# Chosen rather than inherited: the code was written at ~100 columns, and ruff's default 88
+# would rewrap lines that were deliberate. The formatter and the linter read the same number.
+line-length = 100
+target-version = "py312"
+# Python only. Without this ruff 0.17 also reformats code blocks in Markdown and checks
+# generated files like uv.lock, and a formatter gate should be about the source, not the docs.
+include = ["*.py"]
+
+[tool.ruff.lint]
+# A deliberate set, not the moving default: pycodestyle/pyflakes/pyupgrade plus isort and
+# bugbear. Any rule added later is one line here, reviewed like any other change.
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.12"

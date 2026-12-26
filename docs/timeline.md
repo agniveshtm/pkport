@@ -375,3 +375,15 @@
   malformed one warns on stderr and protects nothing. 241 -> 255 tests; verified through the
   real CLI against a real listener behind a real config: the row renders with `⚠` and
   `-k PORT -y` exits 2 with the config wording.
+
+## 2026-12-26
+
+- Implemented #32: `ruff` 0.17.8 and `pyright` 1.1.414 added to the `dev` group, configured in
+  `pyproject.toml` — line length 100, explicit `select = ["E", "F", "W", "I", "B", "UP"]`,
+  `include = ["*.py"]` because ruff 0.17 otherwise reformats Markdown code blocks and checks
+  `uv.lock`, and `[tool.pyright]` over `src` and `tests` at 3.12. Initial findings fixed
+  rather than suppressed so the gate starts blocking: sorted imports, `zip(..., strict=False)`
+  in `_format_cells`, a missing trailing newline, PEP 695 generics replacing the `TypeVar`s,
+  four long lines wrapped, one `ruff format` pass. A new `lint` job in `test.yml` runs the
+  three commands on ubuntu before the matrix; `make lint` runs them locally. 255 tests still
+  pass; ruff, ruff format --check and pyright all clean.
