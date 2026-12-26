@@ -665,3 +665,35 @@ both rules on the live process, like the system one.
 the scan-time one, and an unreadable name counts as protected when a name rule exists — the
 same fail-closed stance as the system check, which also means an unreadable live name is
 already refused as system-level before the user rule is consulted.
+
+## 2026-12-26 — ruff and pyright gate the PR, at 100 columns and a pinned rule set
+
+`.github/workflows/test.yml` ran `pytest` and nothing else, so style and type problems were
+caught by reviewers — Codacy, CodeRabbit and Qodo found them on nearly every PR. #32 moves
+that to a gate: `ruff check`, `ruff format --check` and `pyright` run in a `lint` job before the
+test matrix, and `make lint` runs the same three commands locally. Both tools live in the
+`dev` dependency group so the locked version is what CI and a contributor run, and nothing is
+added to the runtime install.
+
+**Line length 100, written down.** The code was written at about 100 columns; ruff's default
+88 would have rewrapped lines that were deliberate. One number is read by both the formatter
+and the linter.
+
+**The rule set is explicit.** `select = ["E", "F", "W", "I", "B", "UP"]` — pycodestyle,
+pyflakes, warnings, isort, bugbear, pyupgrade — rather than inheriting the installed ruff's
+default, which in 0.17 covers far more (BLE, TRY, RET, PLR, S…) and can widen on any upgrade.
+Any future rule is one line in the same place, reviewed like any other change.
+
+**Python only.** Ruff 0.17's formatter also rewrites code blocks in Markdown and considers
+`uv.lock`; `include = ["*.py"]` keeps the gate about the source, not generated files or docs.
+
+**The initial findings were small enough to fix, not suppress** — the gate starts blocking
+rather than advisory: imports sorted (I001), `zip(..., strict=False)` spelled out in
+`_format_cells` (B905, keeping the documented truncation), the missing trailing newline
+(W292), PEP 695 generics replacing the two `TypeVar`s (UP047), four over-long lines wrapped
+(E501), and one `ruff format` pass. `pyright` was already at 0 errors over `src` and `tests`
+with `pythonVersion = "3.12"`.
+
+The lint job runs on `ubuntu-latest` alone: linting and type checking a pure-Python tree three
+times buys nothing, and the pytest matrix is unchanged. `release.yml` was left as it was —
+its test job repeats the pytest gate on the tagged commit and does not need the lint one.

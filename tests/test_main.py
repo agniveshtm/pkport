@@ -1,74 +1,74 @@
 import io
 import json
 import os
+import socket
+
 # only to name TimeoutExpired; no process is ever started here
 import subprocess  # nosec B404
-import socket
 import sys
 import threading
 import time
 from types import SimpleNamespace
 
+import click
 import psutil
 import pytest
-import click
 import questionary
 from click.testing import CliRunner
 from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
-
 from questionary.prompts.common import InquirerControl
 
 from pkport.main import (
+    CUSTOM_PORT_REQUEST,
+    DOCKER_CACHE_TTL,
     EXIT_BLOCKED,
     EXIT_NOTHING,
     EXIT_OK,
     EXIT_TIMEOUT,
-    CUSTOM_PORT_REQUEST,
-    DOCKER_CACHE_TTL,
+    PARTIAL_SCAN_NOTE,
     KillResult,
     PortRow,
-    ProcessRow,
     ProcCache,
+    ProcessRow,
+    _belongs_to_project,
+    _empty_scan_message,
+    _install_refresh,
+    _lsof_path,
+    _matches_query,
+    _parse_docker_ps,
+    _parse_lsof_sockets,
+    _port_is_listening,
+    _published_ports,
+    _record_refresh_failure,
     _sample_cpu,
+    _search_box_tokens,
     _version,
-    PARTIAL_SCAN_NOTE,
     annotate_containers,
     apply_cpu_update,
-    docker_containers,
     collect_listening_ports,
-    group_by_process,
-    in_project,
-    project_root,
+    config_warning,
+    docker_containers,
     format_header,
     format_row,
+    group_by_process,
+    in_project,
     interactive_tui,
-    _install_refresh,
-    _belongs_to_project,
-    _lsof_path,
-    _parse_lsof_sockets,
-    _empty_scan_message,
-    _port_is_listening,
-    _matches_query,
-    _search_box_tokens,
-    _record_refresh_failure,
-    _parse_docker_ps,
-    _published_ports,
-    is_system_process,
     is_protected_row,
+    is_system_process,
     is_user_protected,
-    config_warning,
-    protection,
-    protection_warnings,
     kill_row,
     kill_rows,
     list_plain,
-    row_ports,
-    row_payload,
     main,
+    project_root,
+    protection,
+    protection_warnings,
     resolve_port,
+    row_payload,
+    row_ports,
     scan_ports,
     select_row,
     sort_rows,
@@ -143,7 +143,15 @@ def _udp_conn(port, pid, raddr=()):
 
 
 class _FakeProcess:
-    def __init__(self, pid, name=None, exe=None, terminate_raises=None, user=None, cpu: float | Exception = 0.0):
+    def __init__(
+        self,
+        pid,
+        name=None,
+        exe=None,
+        terminate_raises=None,
+        user=None,
+        cpu: float | Exception = 0.0,
+    ):
         self.pid = pid
         self._name = name
         self._exe = exe
@@ -243,9 +251,7 @@ def test_collect_listening_ports_skips_none_pid(monkeypatch):
 def test_collect_listening_ports_collects_cpu(monkeypatch):
     conns = [_conn(8080, 123)]
     monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": conns)
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _FakeProcess(pid, cpu=7.5)
-    )
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: _FakeProcess(pid, cpu=7.5))
 
     rows = collect_listening_ports()
 
@@ -552,8 +558,13 @@ def test_list_plain_keeps_the_json_document_parseable(monkeypatch, capsys):
     list_plain(as_json=True)
 
     captured = capsys.readouterr()
-    _check(json.loads(captured.out) == [row_payload(rows[0])], f"stdout must stay JSON: {captured.out!r}")
-    _check(PARTIAL_SCAN_NOTE in captured.err, f"expected the warning on stderr, got: {captured.err!r}")
+    _check(
+        json.loads(captured.out) == [row_payload(rows[0])],
+        f"stdout must stay JSON: {captured.out!r}",
+    )
+    _check(
+        PARTIAL_SCAN_NOTE in captured.err, f"expected the warning on stderr, got: {captured.err!r}"
+    )
 
 
 def test_list_plain_says_nothing_extra_when_the_table_reads(monkeypatch):
@@ -593,7 +604,9 @@ def test_format_row_hides_paths_by_default():
 
     label = format_row(row)
 
-    _check("8828" in label and "29272" in label and "Code.exe" in label, f"unexpected label: {label!r}")
+    _check(
+        "8828" in label and "29272" in label and "Code.exe" in label, f"unexpected label: {label!r}"
+    )
     _check("C:\\Code.exe" not in label, f"path should be hidden, got: {label!r}")
 
 
@@ -692,7 +705,9 @@ def test_system_warning_strips_control_characters():
 
     warning = system_warning(row)
 
-    _check("\x1b" not in warning and "\x07" not in warning, f"control bytes reached it: {warning!r}")
+    _check(
+        "\x1b" not in warning and "\x07" not in warning, f"control bytes reached it: {warning!r}"
+    )
     _check("systemd" in warning, f"expected the system name to survive: {warning!r}")
 
 
@@ -758,7 +773,9 @@ def test_validate_port():
 
 def test_validate_port_unicode_digit_does_not_crash():
     # "²".isdigit() is True but int("²") raises ValueError
-    _check(isinstance(validate_port("\u00b2"), str), "expected superscript digit to fail gracefully")
+    _check(
+        isinstance(validate_port("\u00b2"), str), "expected superscript digit to fail gracefully"
+    )
     # int() parses full-width digits, but only ASCII base-10 digits are accepted
     _check(isinstance(validate_port("\uff11\uff12"), str), "expected full-width digits to fail")
 
@@ -784,7 +801,10 @@ def test_resolve_port_not_listening(monkeypatch):
     row = resolve_port(rows, 9999)
 
     _check(row is None, f"expected None, got: {row!r}")
-    _check(any("no TCP process is listening" in m for m in messages), f"expected a warning, got: {messages!r}")
+    _check(
+        any("no TCP process is listening" in m for m in messages),
+        f"expected a warning, got: {messages!r}",
+    )
 
 
 def test_resolve_port_no_pid(monkeypatch):
@@ -794,7 +814,10 @@ def test_resolve_port_no_pid(monkeypatch):
     row = resolve_port(rows, 8080)
 
     _check(row is None, f"expected None, got: {row!r}")
-    _check(any("no process could be identified" in m for m in messages), f"expected a warning, got: {messages!r}")
+    _check(
+        any("no process could be identified" in m for m in messages),
+        f"expected a warning, got: {messages!r}",
+    )
 
 
 def test_list_plain_with_paths(monkeypatch):
@@ -802,7 +825,10 @@ def test_list_plain_with_paths(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}, paths={r"C:\node.exe"}),
         PortRow(port=8080, pids={123}, names={"python"}, paths={r"C:\python.exe"}),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda collect_paths=False, cache=None, protocol="tcp": rows,
+    )
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -819,7 +845,10 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
     rows = [
         PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=1.5),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda collect_paths=False, cache=None, protocol="tcp": rows,
+    )
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -834,7 +863,10 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
 
 def test_list_plain_header_matches_row_width(monkeypatch):
     rows = [PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=99.9)]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda collect_paths=False, cache=None, protocol="tcp": rows,
+    )
     lines = []
     monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
 
@@ -903,8 +935,7 @@ def _rows_of(choices):
     return [
         choice
         for choice in choices
-        if isinstance(choice, questionary.Choice)
-        and not isinstance(choice, questionary.Separator)
+        if isinstance(choice, questionary.Choice) and not isinstance(choice, questionary.Separator)
     ]
 
 
@@ -950,9 +981,7 @@ def test_kill_row_success(monkeypatch):
     row = PortRow(port=8080, pids={123}, names={"node"})
     proc = _FakeProcess(123)
     monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
-    monkeypatch.setattr(
-        "pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([proc], [])
-    )
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([proc], []))
 
     msg = kill_row(row)
 
@@ -970,7 +999,10 @@ def test_kill_row_access_denied(monkeypatch):
 
     msg = kill_row(row)
 
-    _check("permission denied" in msg.message, f"expected 'permission denied' in message, got: {msg.message!r}")
+    _check(
+        "permission denied" in msg.message,
+        f"expected 'permission denied' in message, got: {msg.message!r}",
+    )
     _check(msg.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {msg.exit_code}")
 
 
@@ -981,7 +1013,9 @@ def test_kill_row_no_such_process(monkeypatch):
 
     msg = kill_row(row)
 
-    _check("already gone" in msg.message, f"expected 'already gone' in message, got: {msg.message!r}")
+    _check(
+        "already gone" in msg.message, f"expected 'already gone' in message, got: {msg.message!r}"
+    )
     _check(msg.exit_code == EXIT_NOTHING, f"expected EXIT_NOTHING, got: {msg.exit_code}")
 
 
@@ -1021,8 +1055,12 @@ def test_kill_row_reports_a_process_that_survives_terminate(monkeypatch):
 
     result = kill_row(row)
 
-    _check("still running" in result.message, f"expected a stalled message, got: {result.message!r}")
-    _check("already gone" not in result.message, f"must not claim it is gone, got: {result.message!r}")
+    _check(
+        "still running" in result.message, f"expected a stalled message, got: {result.message!r}"
+    )
+    _check(
+        "already gone" not in result.message, f"must not claim it is gone, got: {result.message!r}"
+    )
     _check(result.stalled == 1, f"expected stalled 1, got: {result.stalled!r}")
     _check(result.killed == [], f"expected nothing killed, got: {result.killed!r}")
     _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
@@ -1036,7 +1074,10 @@ def test_kill_result_colors_failures_as_warnings():
 
     _check(killed.color == "green", f"expected green for a kill, got: {killed.color!r}")
     for result in (denied, gone, stalled):
-        _check(result.color == "yellow", f"expected yellow for {result.message!r}, got: {result.color!r}")
+        _check(
+            result.color == "yellow",
+            f"expected yellow for {result.message!r}, got: {result.color!r}",
+        )
 
 
 def test_version_option_matches_pyproject(monkeypatch):
@@ -1071,7 +1112,10 @@ def test_version_falls_back_when_metadata_is_missing(monkeypatch):
 def test_cli_bare_non_tty(monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": [])
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda collect_paths=False, cache=None, protocol="tcp": [],
+    )
 
     result = CliRunner().invoke(main, [])
 
@@ -1084,7 +1128,10 @@ def test_cli_list_flag(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}),
         PortRow(port=8080, pids={123}, names={"python"}),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda collect_paths=False, cache=None, protocol="tcp": rows,
+    )
 
     result = CliRunner().invoke(main, ["--list"])
 
@@ -1138,7 +1185,9 @@ def test_cli_kill_blocked_still_exits_nonzero(monkeypatch):
     monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
     monkeypatch.setattr(
         "pkport.main.kill_row",
-        lambda row: KillResult(message="Port 8080: permission denied, 1 process(es) not killed", denied=1),
+        lambda row: KillResult(
+            message="Port 8080: permission denied, 1 process(es) not killed", denied=1
+        ),
     )
 
     result = CliRunner().invoke(main, ["--kill", "8080", "-y"])
@@ -1195,7 +1244,9 @@ def test_collect_prunes_processes_that_stopped_listening(monkeypatch):
     collect_listening_ports(cache=cache)
     _check(123 in cache.procs, "expected the pid to be cached")
 
-    monkeypatch.setattr("pkport.main.psutil.net_connections", lambda kind="tcp": [_conn(8080, None)])
+    monkeypatch.setattr(
+        "pkport.main.psutil.net_connections", lambda kind="tcp": [_conn(8080, None)]
+    )
     collect_listening_ports(cache=cache)
 
     _check(123 not in cache.procs, f"expected the dead pid to be evicted, got: {cache.procs!r}")
@@ -1205,7 +1256,8 @@ def test_denied_cpu_keeps_the_entry_so_it_can_recover(monkeypatch):
     """A denial is not death: the pid stays cached and the row reads '?' until it clears."""
     monkeypatch.setattr("pkport.main.sleep", lambda seconds: None)
     monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _FakeProcess(pid, cpu=psutil.AccessDenied(pid=pid))
+        "pkport.main.psutil.Process",
+        lambda pid: _FakeProcess(pid, cpu=psutil.AccessDenied(pid=pid)),
     )
     cache = ProcCache()
     cache.get(4242)
@@ -1279,10 +1331,16 @@ def test_apply_cpu_update_never_reorders_or_replaces_rows():
     apply_cpu_update(choices, {1: 50.0, 2: 0.0}, format_row)
 
     values = [choice.value for choice in choices]
-    _check([v.port for v in values if isinstance(v, PortRow)] == [3000, 8080], "expected row order preserved")
+    _check(
+        [v.port for v in values if isinstance(v, PortRow)] == [3000, 8080],
+        "expected row order preserved",
+    )
     _check(choices[0].value is rows[0], "expected row identity preserved")
     _check("50.0%" in _title(choices[0]), f"expected the new value, got: {_title(choices[0])!r}")
-    _check("0.0%" in _title(choices[1]), f"expected a zero sample to render, got: {_title(choices[1])!r}")
+    _check(
+        "0.0%" in _title(choices[1]),
+        f"expected a zero sample to render, got: {_title(choices[1])!r}",
+    )
 
 
 def test_apply_cpu_update_marks_an_evicted_process_unknown():
@@ -1313,9 +1371,10 @@ def test_select_row_refreshes_cpu_while_open(monkeypatch):
         return {123: 88.8}
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+
         def feeder():
             time.sleep(0.1)
-            pipe.send_text(" ")   # mark the row: the repaint must keep the marker
+            pipe.send_text(" ")  # mark the row: the repaint must keep the marker
             time.sleep(0.6)
             pipe.send_text("q")
 
@@ -1338,11 +1397,12 @@ def test_interactive_tui_without_resolvable_pids_does_not_crash(monkeypatch):
         PortRow(port=3000, names=set()),
         PortRow(port=8080, names=set()),
     ]
-    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda collect_paths=False, cache=None, protocol="tcp": rows)
-    lines = []
     monkeypatch.setattr(
-        "pkport.main.click.echo", lambda msg="", **kwargs: lines.append(msg)
+        "pkport.main.collect_listening_ports",
+        lambda collect_paths=False, cache=None, protocol="tcp": rows,
     )
+    lines = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: lines.append(msg))
 
     def boom(*args, **kwargs):
         raise AssertionError("select_row must not be reached with no selectable row")
@@ -1473,6 +1533,7 @@ def test_repeated_failures_stop_the_timer_and_flag_the_header(monkeypatch):
     renders = _capture_renders(monkeypatch)
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+
         def feeder():
             time.sleep(0.8)
             pipe.send_text("q")
@@ -1523,6 +1584,7 @@ def test_the_tick_survives_a_failing_scan(monkeypatch):
     renders = _capture_renders(monkeypatch)
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+
         def feeder():
             time.sleep(0.6)
             pipe.send_text("q")
@@ -1544,6 +1606,7 @@ def test_auto_refresh_updates_the_list_without_the_r_key(monkeypatch):
     renders = _capture_renders(monkeypatch)
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+
         def feeder():
             time.sleep(0.6)
             pipe.send_text("q")
@@ -1566,9 +1629,10 @@ def test_auto_refresh_is_paused_while_rows_are_marked(monkeypatch):
     renders = _capture_renders(monkeypatch)
 
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+
         def feeder():
             time.sleep(0.05)
-            pipe.send_text(" ")   # mark the row before any tick fires
+            pipe.send_text(" ")  # mark the row before any tick fires
             time.sleep(0.75)
             pipe.send_text("q")
 
@@ -1588,7 +1652,7 @@ def test_r_refreshes_the_list_in_place(monkeypatch):
         PortRow(port=8080, pids={222}, names={"python"}),
     ]
     refreshed = [
-        PortRow(port=8080, pids={222}, names={"python"}),   # survived
+        PortRow(port=8080, pids={222}, names={"python"}),  # survived
         PortRow(port=9999, pids={333}, names={"newproc"}),  # appeared
     ]
 
@@ -1610,9 +1674,7 @@ def test_r_keeps_the_pointer_on_the_same_port(monkeypatch):
         PortRow(port=8080, pids={222}, names={"b"}),
     ]
 
-    result, _ = _drive_select_row(
-        monkeypatch, "\x0er\r", rows, rescan=lambda show_paths: refreshed
-    )
+    result, _ = _drive_select_row(monkeypatch, "\x0er\r", rows, rescan=lambda show_paths: refreshed)
 
     # down -> 8080, refresh, Enter: the pointer must still be on 8080 even though 1111 sorts first
     _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
@@ -1639,9 +1701,11 @@ def test_r_drops_a_mark_whose_port_stops_listening(monkeypatch):
         PortRow(port=8080, pids={222}, names={"b"}),
     ]
     scans = [
-        [PortRow(port=8080, pids={222}, names={"b"})],                    # 3000 goes away
-        [PortRow(port=3000, pids={999}, names={"imposter"}),              # ...and comes back
-         PortRow(port=8080, pids={222}, names={"b"})],
+        [PortRow(port=8080, pids={222}, names={"b"})],  # 3000 goes away
+        [
+            PortRow(port=3000, pids={999}, names={"imposter"}),  # ...and comes back
+            PortRow(port=8080, pids={222}, names={"b"}),
+        ],
     ]
 
     def rescan(show_paths):
@@ -1666,12 +1730,16 @@ def test_group_by_process_collapses_one_process_holding_many_ports():
     groups = group_by_process(rows)
 
     _check(len(groups) == 2, f"expected 2 groups, got {len(groups)}")
-    _check(groups[0].ports == {3000, 3001}, f"expected both ports together, got: {groups[0].ports!r}")
+    _check(
+        groups[0].ports == {3000, 3001}, f"expected both ports together, got: {groups[0].ports!r}"
+    )
     _check(groups[0].pids == {111}, f"expected the shared pid, got: {groups[0].pids!r}")
     # both rows describe one process, so both carry the same sample -- adding them
     # would report 1.5% as 3.0% purely because the process holds two ports
     _check(groups[0].cpu == 1.5, f"expected the per-process CPU, got: {groups[0].cpu!r}")
-    _check(groups[1].ports == {8080}, f"expected the second process alone, got: {groups[1].ports!r}")
+    _check(
+        groups[1].ports == {8080}, f"expected the second process alone, got: {groups[1].ports!r}"
+    )
 
 
 def test_group_by_process_keeps_unresolved_ports():
@@ -1696,7 +1764,9 @@ def test_grouped_view_renders_a_ports_column():
 
     _check(header.startswith("PORTS"), f"expected a PORTS header, got: {header!r}")
     _check("3000, 3001" in line, f"expected both ports in the row, got: {line!r}")
-    _check(len(header) == len(line), f"grouped header and row widths differ: {header!r} vs {line!r}")
+    _check(
+        len(header) == len(line), f"grouped header and row widths differ: {header!r} vs {line!r}"
+    )
 
 
 def test_ports_cell_never_exceeds_its_column():
@@ -1735,7 +1805,9 @@ def test_grouped_kill_message_names_every_port(monkeypatch):
 
     result = kill_row(row)
 
-    _check("ports 3000, 3001" in result.message, f"expected both ports named, got: {result.message!r}")
+    _check(
+        "ports 3000, 3001" in result.message, f"expected both ports named, got: {result.message!r}"
+    )
     _check(result.killed == [111], f"expected the pid killed, got: {result.killed!r}")
 
 
@@ -1760,7 +1832,12 @@ def test_custom_port_resolves_against_a_fresh_scan(monkeypatch):
     picks = {"n": 0}
 
     def fake_select(
-        rows, rescan=None, refresh_cpu=None, project=None, show_paths=False, sort="port",
+        rows,
+        rescan=None,
+        refresh_cpu=None,
+        project=None,
+        show_paths=False,
+        sort="port",
         show_protocol=False,
     ):
         picks["n"] += 1
@@ -1927,6 +2004,7 @@ def test_kill_rows_treats_an_unreadable_process_as_blocked(monkeypatch):
 
 def test_kill_rows_ignores_a_process_that_already_died(monkeypatch):
     """Gone is not blocked: the rest of the batch should still be killed."""
+
     def factory(pid):
         if pid == 222:
             raise psutil.NoSuchProcess(pid=pid)
@@ -1953,7 +2031,10 @@ def test_kill_rows_passes_a_single_row_result_through(monkeypatch):
 
     result = kill_rows([row])
 
-    _check("Killed PID 111" in result.message, f"expected the single-row wording, got: {result.message!r}")
+    _check(
+        "Killed PID 111" in result.message,
+        f"expected the single-row wording, got: {result.message!r}",
+    )
 
 
 def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
@@ -1967,11 +2048,16 @@ def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
 
     body = _rows_of(choices)
     _check(len(body) == 2, f"expected the duplicates to collapse, got {len(body)} rows")
-    _check("PORTS" in _title(choices[0]), f"expected the grouped header, got: {_title(choices[0])!r}")
+    _check(
+        "PORTS" in _title(choices[0]), f"expected the grouped header, got: {_title(choices[0])!r}"
+    )
     picked = _picked(result)
     if not picked or not isinstance(picked[0], ProcessRow):
         raise AssertionError(f"expected a ProcessRow pick, got: {picked!r}")
-    _check(picked[0].ports == {3000, 3001}, f"expected both ports on the pick, got: {picked[0].ports!r}")
+    _check(
+        picked[0].ports == {3000, 3001},
+        f"expected both ports on the pick, got: {picked[0].ports!r}",
+    )
 
 
 def _docker_run(monkeypatch, *, stdout="", returncode=0, raises=None):
@@ -2178,9 +2264,7 @@ def test_belongs_to_project(monkeypatch, tmp_path, cwd_rel, exe_rel, denied, exp
         cwd = psutil.AccessDenied(111)
     if denied == "both":
         exe = psutil.NoSuchProcess(111)
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=cwd, exe=exe)
-    )
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=cwd, exe=exe))
 
     got = _belongs_to_project(111, root)
 
@@ -2290,9 +2374,7 @@ def test_select_row_project_filter_narrows_the_list(monkeypatch, tmp_path):
 def test_select_row_project_filter_fails_open(monkeypatch, tmp_path):
     root = tmp_path.resolve()
     rows = [PortRow(port=5432, pids={222}, names={"postgres"})]
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None)
-    )
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None))
 
     header, titles = _drive_project_picker(monkeypatch, root, rows)
 
@@ -2327,15 +2409,14 @@ def _drive_paused(monkeypatch, chunks, rows, project=None):
     captured = {}
     _spy_on_select(monkeypatch, captured)
     with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+
         def feeder():
             for chunk in chunks:
                 time.sleep(0.1)
                 pipe.send_text(chunk)
 
         threading.Thread(target=feeder, daemon=True).start()
-        result = select_row(
-            rows, rescan=lambda show_paths: rows, project=project or None
-        )
+        result = select_row(rows, rescan=lambda show_paths: rows, project=project or None)
     return result, captured["ic"].choices
 
 
@@ -2489,8 +2570,9 @@ def test_the_search_box_renders_bordered_and_titled():
     rows = _query_rows()
     buffer = io.StringIO()
 
-    with create_pipe_input() as pipe, create_app_session(
-        input=pipe, output=PlainTextOutput(buffer)
+    with (
+        create_pipe_input() as pipe,
+        create_app_session(input=pipe, output=PlainTextOutput(buffer)),
     ):
         pipe.send_text("/post\rq")
         select_row(rows, rescan=lambda show_paths: rows)
@@ -2499,8 +2581,6 @@ def test_the_search_box_renders_bordered_and_titled():
     _check("| filter |" in text, f"expected the box title, got: {text[-300:]!r}")
     _check("/ post" in text, f"expected the query inside the box, got: {text[-300:]!r}")
     _check("┌" in text and "└" in text, f"expected a drawn border, got: {text[-300:]!r}")
-
-
 
 
 def test_row_payload_has_the_documented_shape():
@@ -2547,7 +2627,9 @@ def test_row_payload_includes_paths_only_when_requested():
 
 def test_row_payload_does_not_leak_presentation():
     # the warning marker and the column padding belong to format_row, not to JSON
-    dumped = json.dumps(row_payload(PortRow(port=135, pids={4}, names={"System"})), ensure_ascii=False)
+    dumped = json.dumps(
+        row_payload(PortRow(port=135, pids={4}, names={"System"})), ensure_ascii=False
+    )
 
     _check(dumped.isascii(), f"presentation must not leak into JSON, got: {dumped!r}")
 
@@ -2577,9 +2659,7 @@ def test_list_plain_json_keeps_the_fallback_note_off_stdout(monkeypatch, tmp_pat
         "pkport.main.collect_listening_ports",
         lambda **_: [PortRow(port=5432, pids={222}, names={"postgres"})],
     )
-    monkeypatch.setattr(
-        "pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None)
-    )
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: _fake_proc(cwd=None, exe=None))
     streams = {"out": [], "err": []}
 
     def echo(msg="", err=False, **kwargs):
@@ -2616,7 +2696,9 @@ def test_cli_json_prints_no_banner(monkeypatch):
 
     result = CliRunner().invoke(main, ["-l", "--json"])
 
-    _check(result.output.lstrip().startswith("["), f"expected raw JSON, got: {result.output[:80]!r}")
+    _check(
+        result.output.lstrip().startswith("["), f"expected raw JSON, got: {result.output[:80]!r}"
+    )
 
 
 def test_cli_json_adds_paths_when_asked(monkeypatch):
@@ -2640,6 +2722,7 @@ def test_cli_json_refuses_to_describe_a_kill(monkeypatch):
     _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
     _check("--json describes the listing" in result.output, f"got: {result.output!r}")
 
+
 def test_select_row_can_start_with_the_path_column(monkeypatch):
     # `pkport --paths` on a TTY must seed the picker, not be a silent no-op
     rows = [PortRow(port=3000, pids={111}, names={"node"}, paths={r"C:\node.exe"})]
@@ -2661,6 +2744,7 @@ def test_select_row_starts_without_the_path_column(monkeypatch):
         not _title(choices[0]).endswith("PATH"),
         f"PATH must stay opt-in, got: {_title(choices[0])!r}",
     )
+
 
 def _listing_output(monkeypatch, **kwargs):
     messages = []
@@ -2796,6 +2880,7 @@ def test_resorting_keeps_the_pointer_on_the_same_port(monkeypatch):
 
     # down was on 8080 while it sorted second; after the refresh it sorts first
     _check([row_ports(row) for row in _picked(result)] == [[8080]], f"got: {result!r}")
+
 
 def _listener():
     """A real listening socket on an ephemeral loopback port; the caller closes it."""
@@ -2960,6 +3045,7 @@ def test_cli_wait_does_not_combine_with_the_listing():
 
     _check(result.exit_code == 2, f"expected a usage error, got: {result.exit_code}")
     _check("does not combine" in result.output, f"got: {result.output!r}")
+
 
 def _deny_socket_table(monkeypatch):
     """Make psutil refuse net_connections() the way macOS does for an unprivileged process."""
@@ -3325,7 +3411,9 @@ def test_cli_protocol_udp_is_passed_to_the_scan(monkeypatch):
     _check("Listening UDP ports" in result.output, f"expected the udp banner: {result.output!r}")
 
 
-@pytest.mark.parametrize("args", [["-k", "8080", "--protocol", "all"], ["--wait", "8080", "--protocol", "all"]])
+@pytest.mark.parametrize(
+    "args", [["-k", "8080", "--protocol", "all"], ["--wait", "8080", "--protocol", "all"]]
+)
 def test_cli_rejects_protocol_all_where_one_protocol_is_needed(args):
     result = CliRunner().invoke(main, args)
 
@@ -3343,7 +3431,9 @@ def test_no_config_file_protects_nothing():
     _check(rule.processes == frozenset(), f"expected no process rules, got: {rule.processes!r}")
     row = PortRow(port=5432, pids={999}, names={"postgres"})
     _check(is_user_protected(row) is False, "an absent config must protect nothing")
-    _check(protection_warnings(row) == [], f"expected no warnings, got: {protection_warnings(row)!r}")
+    _check(
+        protection_warnings(row) == [], f"expected no warnings, got: {protection_warnings(row)!r}"
+    )
 
 
 def test_protect_ports_refuses_the_row_with_a_config_message(tmp_path):
@@ -3389,7 +3479,9 @@ def test_config_only_protects_the_rows_it_names(tmp_path):
 
 def test_malformed_config_warns_on_stderr_and_protects_nothing(monkeypatch, tmp_path):
     calls = []
-    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: calls.append((msg, kwargs)))
+    monkeypatch.setattr(
+        "pkport.main.click.echo", lambda msg="", **kwargs: calls.append((msg, kwargs))
+    )
     path = _write_config(tmp_path, "protect_ports = [5432\n")
 
     rule = protection()
@@ -3412,7 +3504,9 @@ def test_config_with_wrong_types_warns_and_protects_nothing(monkeypatch, tmp_pat
     _write_config(tmp_path, 'protect_ports = ["5432"]\n')
 
     _check(protection().ports == frozenset(), "a port list of strings must be refused")
-    _check(any("protect_ports must be" in msg for msg in calls), f"expected an explanation: {calls!r}")
+    _check(
+        any("protect_ports must be" in msg for msg in calls), f"expected an explanation: {calls!r}"
+    )
 
 
 def test_system_only_row_keeps_the_unchanged_message():
@@ -3446,7 +3540,9 @@ def test_a_config_protected_row_renders_with_the_warning_marker(tmp_path):
     plain = PortRow(port=3000, pids={999}, names={"node"}, users={"u"}, cpu=0.0)
 
     _check("⚠" in format_row(posted), f"expected the protection marker: {format_row(posted)!r}")
-    _check("⚠" not in format_row(plain), f"an ordinary row carries no marker: {format_row(plain)!r}")
+    _check(
+        "⚠" not in format_row(plain), f"an ordinary row carries no marker: {format_row(plain)!r}"
+    )
 
 
 def test_kill_row_refuses_a_config_protected_port(monkeypatch, tmp_path):
@@ -3477,7 +3573,9 @@ def test_kill_row_refuses_a_config_protected_name_on_the_live_process(monkeypatc
     result = kill_row(row)
 
     _check(proc.terminated == 0, f"expected no terminate call, got: {proc.terminated}")
-    _check(result.user_refused == 1 and result.refused == 0, f"expected a config refusal: {result!r}")
+    _check(
+        result.user_refused == 1 and result.refused == 0, f"expected a config refusal: {result!r}"
+    )
 
 
 def test_kill_rows_preflight_stops_on_a_config_protected_row(monkeypatch, tmp_path):

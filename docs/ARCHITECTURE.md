@@ -341,3 +341,9 @@ attribute). The TUI is tested for real but headlessly: `create_pipe_input()` +
 `DummyOutput()` feed actual keystrokes, so header placement, pointer start position, and
 the `p` toggle are asserted on the choice objects the app builds. An autouse fixture pins
 `CPU_SAMPLE_INTERVAL` to `0` so tests never sleep.
+
+Two static gates run before the suite, locally through `make lint` and in CI's `lint` job:
+`ruff check` with the rule set in `pyproject.toml` and `ruff format --check` at 100 columns,
+then `pyright` over `src` and `tests` (0 errors). Ruff is configured to look at `*.py` only —
+its 0.17 default also formats code blocks in Markdown and checks `uv.lock`, and the gate is
+about the source, not generated files or docs.
