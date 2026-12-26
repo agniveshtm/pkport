@@ -9,6 +9,14 @@ and `pkport.exe`.
 
 ### Added
 
+- An optional `config.toml` (`$XDG_CONFIG_HOME/pkport/config.toml`, else
+  `~/.config/pkport/config.toml`) protects ports and processes from being killed:
+  `protect_ports = [5432]` and `protect_processes = ["postgres"]`. A matching row is refused
+  in the picker and with `-k` — `-y` does not override it — and carries the same `⚠` marker
+  as a system process, but its message names the rule that matched and how to lift it rather
+  than reusing the system-process wording; a row protected by both reports both reasons. An
+  absent file protects nothing and a malformed one warns on stderr and protects nothing
+  either. Added for #31.
 - `--protocol tcp|udp|all` picks which socket type the listing, the picker and `--json` scan;
   the default stays `tcp`, and a TCP listing is unchanged. UDP has no listening state, so a
   socket with a peer address is treated as a client on an ephemeral port and left out, which

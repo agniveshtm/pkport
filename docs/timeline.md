@@ -365,3 +365,13 @@
   skipping `->` connected sockets; Docker annotations stay on TCP rows only. 216 -> 241 tests,
   and verified against a real TCP and UDP socket bound to one port: `-l` lists one row,
   `--protocol all` lists two with the PROTO column, and the `-k --protocol all` check exits 2.
+- Implemented #31: an optional `config.toml` under `$XDG_CONFIG_HOME/pkport/` (else
+  `~/.config/pkport/`) with `protect_ports` and `protect_processes`. A matching row is refused
+  in the picker, in `kill_rows`' preflight and in `-k`, and `-y` does not override it; it
+  carries the same `⚠` marker, but `protection_warnings()` gives it its own message naming the
+  rule, the matched entry and the file to edit — and returns both lines when the system rule
+  and the config both hit. `KillResult.user_refused` keeps config refusals out of the
+  "system-level" count. The config is read once (`tomllib`), absent protects nothing, a
+  malformed one warns on stderr and protects nothing. 241 -> 255 tests; verified through the
+  real CLI against a real listener behind a real config: the row renders with `⚠` and
+  `-k PORT -y` exits 2 with the config wording.

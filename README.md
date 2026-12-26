@@ -39,6 +39,7 @@ Discover and kill dev server ports from an interactive terminal picker or direct
   pays nothing.
 - **Kill by port** — `pkport -k <PORT>` (CLI) or press `a` in the TUI to type a custom port and terminate it.
 - **Safe by default** — asks for confirmation before killing, with `-y` to bypass.
+- **Protected by you** — an optional config lists ports and process names pkport must never kill, and `-y` does not override it.
 - **Robust error handling** — gracefully handles `AccessDenied` (permission errors) and `NoSuchProcess` (already-gone processes).
 - **Non-TTY friendly** — falls back to plain listing when stdin/stdout aren't a terminal (perfect for CI/scripts).
 - **Cross-platform** — Linux, macOS, and Windows.
@@ -254,6 +255,28 @@ udp/8080 can be two different processes, so with `--protocol all` they render as
 the table gains a `PROTO` column — `--json` gains a `protocol` field for the same reason.
 `--kill` and `--wait` act on one port, so they need one protocol: `--protocol all` is a usage
 error there.
+
+## Configuration
+
+One optional file — `$XDG_CONFIG_HOME/pkport/config.toml`, or `~/.config/pkport/config.toml`
+— lists what pkport must never kill:
+
+```toml
+protect_ports = [5432, 3306]
+protect_processes = ["postgres", "mysqld", "ollama app.exe"]
+```
+
+A protected row is refused everywhere — the picker, `-k`, and `-y` does not override it —
+and it carries the same `⚠` marker as a system process. The refusal says why, naming the
+rule that matched and how to lift it, instead of reusing the system-process wording:
+
+```
+⚠️  Port 5432 is protected by your config (protect_ports lists 5432). Remove the entry from ~/.config/pkport/config.toml to allow killing it.
+```
+
+Names match case-insensitively. A row protected by both the system rule and your config
+reports both reasons. The file is optional and never breaks the tool: absent, nothing is
+protected; malformed, a warning goes to stderr and pkport runs with no protection.
 
 ## Benchmark
 
