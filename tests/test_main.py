@@ -213,6 +213,30 @@ def _title(choice) -> str:
     return title if isinstance(title, str) else ""
 
 
+def _stub_collector(monkeypatch, rows):
+    """Point the scan at `rows`: list_plain and the CLI read collect_listening_ports."""
+    monkeypatch.setattr(
+        "pkport.main.collect_listening_ports",
+        lambda collect_paths=False, cache=None, protocol="tcp": rows,
+    )
+
+
+def _capture_echo(monkeypatch):
+    """Capture every line click.echo prints, and return the list that collects them."""
+    lines = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: lines.append(msg))
+    return lines
+
+
+def _stub_kill_row_process(monkeypatch, *, survives: bool = False) -> _FakeProcess:
+    """Fake PID 123 behind kill_row; wait_procs reports it gone, or still alive."""
+    proc = _FakeProcess(123)
+    gone, alive = ([], [proc]) if survives else ([proc], [])
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: (gone, alive))
+    return proc
+
+
 def test_collect_listening_ports_normal(monkeypatch):
     conns = [
         _conn(8080, 123),
@@ -825,12 +849,8 @@ def test_list_plain_with_paths(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}, paths={r"C:\node.exe"}),
         PortRow(port=8080, pids={123}, names={"python"}, paths={r"C:\python.exe"}),
     ]
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda collect_paths=False, cache=None, protocol="tcp": rows,
-    )
-    lines = []
-    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+    _stub_collector(monkeypatch, rows)
+    lines = _capture_echo(monkeypatch)
 
     list_plain(show_paths=True)
 
@@ -845,12 +865,8 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
     rows = [
         PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=1.5),
     ]
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda collect_paths=False, cache=None, protocol="tcp": rows,
-    )
-    lines = []
-    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+    _stub_collector(monkeypatch, rows)
+    lines = _capture_echo(monkeypatch)
 
     list_plain()
 
@@ -863,12 +879,8 @@ def test_list_plain_prints_header_before_rows(monkeypatch):
 
 def test_list_plain_header_matches_row_width(monkeypatch):
     rows = [PortRow(port=3000, pids={456}, names={"node"}, users={"agniv"}, cpu=99.9)]
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda collect_paths=False, cache=None, protocol="tcp": rows,
-    )
-    lines = []
-    monkeypatch.setattr("pkport.main.click.echo", lambda msg, **kwargs: lines.append(msg))
+    _stub_collector(monkeypatch, rows)
+    lines = _capture_echo(monkeypatch)
 
     list_plain()
 
@@ -979,9 +991,7 @@ def test_select_row_path_toggle_updates_header_and_rows(monkeypatch):
 
 def test_kill_row_success(monkeypatch):
     row = PortRow(port=8080, pids={123}, names={"node"})
-    proc = _FakeProcess(123)
-    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
-    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([proc], []))
+    _stub_kill_row_process(monkeypatch)
 
     msg = kill_row(row)
 
@@ -1049,9 +1059,7 @@ def test_kill_row_fails_closed_on_unknown_identity(monkeypatch):
 def test_kill_row_reports_a_process_that_survives_terminate(monkeypatch):
     # wait_procs timing out means the process is still alive -- not "already gone"
     row = PortRow(port=8080, pids={123}, names={"node"})
-    proc = _FakeProcess(123)
-    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
-    monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: ([], [proc]))
+    _stub_kill_row_process(monkeypatch, survives=True)
 
     result = kill_row(row)
 
@@ -1112,10 +1120,7 @@ def test_version_falls_back_when_metadata_is_missing(monkeypatch):
 def test_cli_bare_non_tty(monkeypatch):
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: False)
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda collect_paths=False, cache=None, protocol="tcp": [],
-    )
+    _stub_collector(monkeypatch, [])
 
     result = CliRunner().invoke(main, [])
 
@@ -1128,10 +1133,7 @@ def test_cli_list_flag(monkeypatch):
         PortRow(port=3000, pids={456}, names={"node"}),
         PortRow(port=8080, pids={123}, names={"python"}),
     ]
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda collect_paths=False, cache=None, protocol="tcp": rows,
-    )
+    _stub_collector(monkeypatch, rows)
 
     result = CliRunner().invoke(main, ["--list"])
 
@@ -1397,12 +1399,8 @@ def test_interactive_tui_without_resolvable_pids_does_not_crash(monkeypatch):
         PortRow(port=3000, names=set()),
         PortRow(port=8080, names=set()),
     ]
-    monkeypatch.setattr(
-        "pkport.main.collect_listening_ports",
-        lambda collect_paths=False, cache=None, protocol="tcp": rows,
-    )
-    lines = []
-    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: lines.append(msg))
+    _stub_collector(monkeypatch, rows)
+    lines = _capture_echo(monkeypatch)
 
     def boom(*args, **kwargs):
         raise AssertionError("select_row must not be reached with no selectable row")
@@ -1451,6 +1449,26 @@ def _capture_renders(monkeypatch):
         return tokens
 
     monkeypatch.setattr(InquirerControl, "_get_choice_tokens", spy)
+    return renders
+
+
+def _run_with_timer(monkeypatch, initial, rescan, *, steps, refresh_cpu=None):
+    """Run select_row headlessly while a timer thread types `steps` as (delay, text) pairs.
+
+    Returns every render the picker made, in order.
+    """
+    renders = _capture_renders(monkeypatch)
+
+    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
+
+        def feeder():
+            for delay, text in steps:
+                time.sleep(delay)
+                pipe.send_text(text)
+
+        threading.Thread(target=feeder, daemon=True).start()
+        select_row(initial, rescan=rescan, refresh_cpu=refresh_cpu)
+
     return renders
 
 
@@ -1530,16 +1548,7 @@ def test_repeated_failures_stop_the_timer_and_flag_the_header(monkeypatch):
         calls["n"] += 1
         raise RuntimeError("net_connections is broken")
 
-    renders = _capture_renders(monkeypatch)
-
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-
-        def feeder():
-            time.sleep(0.8)
-            pipe.send_text("q")
-
-        threading.Thread(target=feeder, daemon=True).start()
-        select_row(initial, rescan=rescan)
+    renders = _run_with_timer(monkeypatch, initial, rescan, steps=[(0.8, "q")])
 
     _check(
         any("auto-refresh stopped" in render for render in renders),
@@ -1581,16 +1590,7 @@ def test_the_tick_survives_a_failing_scan(monkeypatch):
             raise RuntimeError("net_connections blew up")
         return fresh
 
-    renders = _capture_renders(monkeypatch)
-
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-
-        def feeder():
-            time.sleep(0.6)
-            pipe.send_text("q")
-
-        threading.Thread(target=feeder, daemon=True).start()
-        select_row(initial, rescan=rescan)
+    renders = _run_with_timer(monkeypatch, initial, rescan, steps=[(0.6, "q")])
 
     _check(calls["n"] >= 2, f"expected the refresher to keep going, got {calls['n']} scans")
     _check(
@@ -1603,16 +1603,8 @@ def test_auto_refresh_updates_the_list_without_the_r_key(monkeypatch):
     monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.05)
     initial = [PortRow(port=3000, pids={111}, names={"node"})]
     fresh = [PortRow(port=8080, pids={222}, names={"python"})]
-    renders = _capture_renders(monkeypatch)
 
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-
-        def feeder():
-            time.sleep(0.6)
-            pipe.send_text("q")
-
-        threading.Thread(target=feeder, daemon=True).start()
-        select_row(initial, rescan=lambda show_paths: fresh)
+    renders = _run_with_timer(monkeypatch, initial, lambda show_paths: fresh, steps=[(0.6, "q")])
 
     _check(
         any("8080" in render for render in renders),
@@ -1626,18 +1618,15 @@ def test_auto_refresh_is_paused_while_rows_are_marked(monkeypatch):
     monkeypatch.setattr("pkport.main.REFRESH_INTERVAL", 0.2)
     initial = [PortRow(port=3000, pids={111}, names={"node"}, cpu=1.0)]
     fresh = [PortRow(port=8080, pids={222}, names={"python"})]
-    renders = _capture_renders(monkeypatch)
 
-    with create_pipe_input() as pipe, create_app_session(input=pipe, output=DummyOutput()):
-
-        def feeder():
-            time.sleep(0.05)
-            pipe.send_text(" ")  # mark the row before any tick fires
-            time.sleep(0.75)
-            pipe.send_text("q")
-
-        threading.Thread(target=feeder, daemon=True).start()
-        select_row(initial, rescan=lambda show_paths: fresh, refresh_cpu=lambda: {111: 42.0})
+    renders = _run_with_timer(
+        monkeypatch,
+        initial,
+        lambda show_paths: fresh,
+        # mark the row before any tick fires, then let a few ticks pass
+        steps=[(0.05, " "), (0.75, "q")],
+        refresh_cpu=lambda: {111: 42.0},
+    )
 
     last = renders[-1]
     _check("3000" in last, f"expected the marked row kept, got: {last!r}")
