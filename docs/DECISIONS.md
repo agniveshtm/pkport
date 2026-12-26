@@ -637,3 +637,31 @@ matches the protocol, so `udp` narrows an `all` listing.
 
 The kill flow keeps the same exit codes and reuses `kill_row()` unchanged, since a PID is a
 PID and a scan just finds them by a different socket type.
+
+## 2026-12-17 — The user's own protection list is a config file, and its refusal says why
+
+The system guard is a hardcoded name list plus the Windows low-PID rule; it cannot express
+"never kill my database". #31 adds one optional file — `$XDG_CONFIG_HOME/pkport/config.toml`,
+else `~/.config/pkport/config.toml` — with `protect_ports` and `protect_processes`, parsed by
+stdlib `tomllib`, read once per process into a `UserProtection` because the picker checks every
+render. Absent protects nothing; malformed warns once on stderr and protects nothing either,
+so the file can never break the tool. The whole file is ignored on a type error rather than
+half-applied — a config that cannot be understood should not silently protect a subset.
+
+**Matching, and the message.** A row matches by port number or by case-insensitive process
+name (same shape as `SYSTEM_PROCESS_NAMES`). The refusal is the system refusal — same `⚠`
+marker, same fail-closed revalidation on the live process, same exit code 2, and `-y` was
+never a bypass — but the words are not: a config-protected row gets its own line naming the
+rule that matched, the entry itself, and the file to edit to lift it. Reusing "may crash or
+destabilize the operating system" for a process the user deliberately protected would be a
+lie. `protection_warnings()` returns both lines when a row is protected by both rules.
+
+**Separate counts.** `KillResult` gains `user_refused` beside `refused`: the system count
+reports "system-level process(es) not killed" and must not swallow the config ones, so the
+two messages stay truthful in the mixed case too. The batch preflight (`_blocked_rows`) checks
+both rules on the live process, like the system one.
+
+**Live re-check.** `is_user_protected(row, proc)` re-reads the live name instead of trusting
+the scan-time one, and an unreadable name counts as protected when a name rule exists — the
+same fail-closed stance as the system check, which also means an unreadable live name is
+already refused as system-level before the user rule is consulted.

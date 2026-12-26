@@ -57,6 +57,11 @@ from pkport.main import (
     _parse_docker_ps,
     _published_ports,
     is_system_process,
+    is_protected_row,
+    is_user_protected,
+    config_warning,
+    protection,
+    protection_warnings,
     kill_row,
     kill_rows,
     list_plain,
@@ -98,6 +103,29 @@ def _reset_scan_partial():
     module._LAST_SCAN_PARTIAL = False
     yield
     module._LAST_SCAN_PARTIAL = False
+
+
+@pytest.fixture(autouse=True)
+def _empty_user_config(monkeypatch, tmp_path):
+    """The user config is read once and lives under XDG_CONFIG_HOME; give every test its own
+    empty one so a developer's real protect list can never leak into the suite."""
+    import pkport.main as module
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    module._PROTECTION = None
+    yield
+    module._PROTECTION = None
+
+
+def _write_config(tmp_path, text):
+    """Write a config at the path the autouse fixture points XDG_CONFIG_HOME at."""
+    path = tmp_path / "pkport" / "config.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    import pkport.main as module
+
+    module._PROTECTION = None  # the cache is read-once; a fresh file needs a fresh read
+    return path
 
 
 def _conn(port, pid, status=None, raddr=()):
@@ -3303,3 +3331,219 @@ def test_cli_rejects_protocol_all_where_one_protocol_is_needed(args):
 
     _check(result.exit_code == 2, f"expected a usage error, got {result.exit_code}")
     _check("one protocol" in result.output, f"expected an explanation, got: {result.output!r}")
+
+
+# --- user-defined protection (#31) ---
+
+
+def test_no_config_file_protects_nothing():
+    rule = protection()
+
+    _check(rule.ports == frozenset(), f"expected no port rules, got: {rule.ports!r}")
+    _check(rule.processes == frozenset(), f"expected no process rules, got: {rule.processes!r}")
+    row = PortRow(port=5432, pids={999}, names={"postgres"})
+    _check(is_user_protected(row) is False, "an absent config must protect nothing")
+    _check(protection_warnings(row) == [], f"expected no warnings, got: {protection_warnings(row)!r}")
+
+
+def test_protect_ports_refuses_the_row_with_a_config_message(tmp_path):
+    path = _write_config(tmp_path, "protect_ports = [5432]\n")
+    row = PortRow(port=5432, pids={999}, names={"postgres"})
+
+    _check(is_user_protected(row) is True, "expected the port rule to hit")
+    _check(is_protected_row(row) is True, "expected the row to count as protected")
+    warning = config_warning(row) or ""
+    _check(bool(warning), "expected a config warning")
+    _check("protected by your config" in warning, f"expected the config wording: {warning!r}")
+    _check(
+        "protect_ports" in warning and "5432" in warning,
+        f"expected the rule and the matched port named: {warning!r}",
+    )
+    _check(str(path) in warning, f"expected the config path to lift it: {warning!r}")
+    _check(
+        "crash or destabilize" not in warning,
+        f"the system-process wording must not be reused: {warning!r}",
+    )
+
+
+def test_protect_processes_matches_case_insensitively(tmp_path):
+    _write_config(tmp_path, 'protect_processes = ["Postgres", "Ollama App.exe"]\n')
+    row = PortRow(port=8080, pids={999}, names={"postgres"})
+
+    _check(is_user_protected(row) is True, "expected the name rule to hit, case-insensitively")
+    warning = config_warning(row) or ""
+    _check(bool(warning), "expected a config warning")
+    _check(
+        "protect_processes" in warning and "postgres" in warning,
+        f"expected the rule and the matched name: {warning!r}",
+    )
+
+
+def test_config_only_protects_the_rows_it_names(tmp_path):
+    _write_config(tmp_path, 'protect_ports = [5432]\nprotect_processes = ["postgres"]\n')
+    other = PortRow(port=3000, pids={2}, names={"node"})
+
+    _check(is_user_protected(other) is False, "expected an unrelated row to be unprotected")
+    _check(config_warning(other) is None, "expected no config warning for it")
+
+
+def test_malformed_config_warns_on_stderr_and_protects_nothing(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: calls.append((msg, kwargs)))
+    path = _write_config(tmp_path, "protect_ports = [5432\n")
+
+    rule = protection()
+
+    _check(rule.ports == frozenset(), "a broken config must protect nothing")
+    _check(
+        not is_user_protected(PortRow(port=5432, pids={999}, names={"postgres"})),
+        "a broken config degrades to today's behaviour",
+    )
+    _check(
+        any("ignoring" in msg and str(path) in msg for msg, _ in calls),
+        f"expected a warning naming the file, got: {calls!r}",
+    )
+    _check(all(kwargs.get("err") for _, kwargs in calls), "the warning belongs on stderr")
+
+
+def test_config_with_wrong_types_warns_and_protects_nothing(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: calls.append(msg))
+    _write_config(tmp_path, 'protect_ports = ["5432"]\n')
+
+    _check(protection().ports == frozenset(), "a port list of strings must be refused")
+    _check(any("protect_ports must be" in msg for msg in calls), f"expected an explanation: {calls!r}")
+
+
+def test_system_only_row_keeps_the_unchanged_message():
+    row = PortRow(port=135, pids={1}, names={"svchost.exe"})
+
+    _check(
+        protection_warnings(row) == [system_warning(row)],
+        f"expected exactly today's system warning, got: {protection_warnings(row)!r}",
+    )
+
+
+def test_a_row_protected_by_both_rules_reports_both(tmp_path):
+    _write_config(tmp_path, 'protect_ports = [135]\nprotect_processes = ["svchost.exe"]\n')
+    row = PortRow(port=135, pids={1}, names={"svchost.exe"})
+
+    warnings = protection_warnings(row)
+
+    _check(len(warnings) == 2, f"expected both reasons, got: {warnings!r}")
+    _check(warnings[0] == system_warning(row), "the system reason is unchanged")
+    _check(
+        "protected by your config" in warnings[1]
+        and "protect_ports" in warnings[1]
+        and "protect_processes" in warnings[1],
+        f"expected the config reason naming both rules: {warnings[1]!r}",
+    )
+
+
+def test_a_config_protected_row_renders_with_the_warning_marker(tmp_path):
+    _write_config(tmp_path, "protect_ports = [5432]\n")
+    posted = PortRow(port=5432, pids={999}, names={"postgres"}, users={"u"}, cpu=0.0)
+    plain = PortRow(port=3000, pids={999}, names={"node"}, users={"u"}, cpu=0.0)
+
+    _check("⚠" in format_row(posted), f"expected the protection marker: {format_row(posted)!r}")
+    _check("⚠" not in format_row(plain), f"an ordinary row carries no marker: {format_row(plain)!r}")
+
+
+def test_kill_row_refuses_a_config_protected_port(monkeypatch, tmp_path):
+    _write_config(tmp_path, "protect_ports = [5432]\n")
+    row = PortRow(port=5432, pids={123}, names={"postgres"})
+    proc = _TrackingProcess(123, name="postgres")
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+
+    result = kill_row(row)
+
+    _check(proc.terminated == 0, f"expected no terminate call, got: {proc.terminated}")
+    _check(result.user_refused == 1, f"expected a config refusal, got: {result!r}")
+    _check(result.refused == 0, "a config refusal must not be counted as system-level")
+    _check(
+        "protected by your config" in result.message and "system-level" not in result.message,
+        f"expected the config wording only: {result.message!r}",
+    )
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got {result.exit_code}")
+
+
+def test_kill_row_refuses_a_config_protected_name_on_the_live_process(monkeypatch, tmp_path):
+    _write_config(tmp_path, 'protect_processes = ["postgres"]\n')
+    # the scan said "node", but by kill time the PID is a protected name
+    row = PortRow(port=8080, pids={123}, names={"node"})
+    proc = _TrackingProcess(123, name="postgres")
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+
+    result = kill_row(row)
+
+    _check(proc.terminated == 0, f"expected no terminate call, got: {proc.terminated}")
+    _check(result.user_refused == 1 and result.refused == 0, f"expected a config refusal: {result!r}")
+
+
+def test_kill_rows_preflight_stops_on_a_config_protected_row(monkeypatch, tmp_path):
+    _write_config(tmp_path, "protect_ports = [5432]\n")
+    rows = [
+        PortRow(port=5432, pids={123}, names={"postgres"}),
+        PortRow(port=3000, pids={456}, names={"node"}),
+    ]
+    proc = _FakeProcess(123, name="postgres")
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+
+    result = kill_rows(rows)
+
+    _check(result.killed == [], f"expected nothing killed, got: {result.killed!r}")
+    _check("nothing killed" in result.message, f"expected the batch refusal: {result.message!r}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got {result.exit_code}")
+
+
+def test_cli_kill_refuses_a_config_protected_port_even_with_yes(monkeypatch, tmp_path):
+    _write_config(tmp_path, "protect_ports = [5432]\n")
+    rows = [PortRow(port=5432, pids={123}, names={"postgres"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    killed = []
+    monkeypatch.setattr("pkport.main.kill_row", lambda row: killed.append(row))
+
+    result = CliRunner().invoke(main, ["--kill", "5432", "-y"])
+
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got {result.exit_code}")
+    _check(killed == [], "-y must not bypass the protection")
+    _check(
+        "protected by your config" in result.output,
+        f"expected the config reason: {result.output!r}",
+    )
+    _check(
+        "refusing to kill a process protected by your config" in result.output,
+        f"expected the config refusal: {result.output!r}",
+    )
+    _check("Killed" not in result.output, f"expected no kill: {result.output!r}")
+
+
+def test_tui_refuses_a_config_protected_row(monkeypatch, tmp_path):
+    _write_config(tmp_path, "protect_ports = [5432]\n")
+    rows = [PortRow(port=5432, pids={123}, names={"postgres"})]
+    picks = {"n": 0}
+    echoed = []
+
+    def fake_select(*args, **kwargs):
+        picks["n"] += 1
+        return rows if picks["n"] == 1 else None
+
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    monkeypatch.setattr("pkport.main.select_row", fake_select)
+    monkeypatch.setattr("pkport.main.confirm_exit_to_interactive", lambda: None)
+    monkeypatch.setattr(
+        "pkport.main.confirm_kill",
+        lambda picked: pytest.fail("a protected row must not reach the confirm prompt"),
+    )
+    monkeypatch.setattr(
+        "pkport.main.kill_rows",
+        lambda picked: pytest.fail("a protected row must not be killed"),
+    )
+    monkeypatch.setattr("pkport.main.click.clear", lambda: None)
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: echoed.append(msg))
+
+    interactive_tui("test")
+
+    joined = "\n".join(echoed)
+    _check("protected by your config" in joined, f"expected the config warning: {joined!r}")
+    _check("protect_ports lists 5432" in joined, f"expected the matched rule: {joined!r}")

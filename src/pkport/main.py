@@ -6,6 +6,7 @@ import socket
 import subprocess  # nosec B404
 import sys
 import threading
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from importlib import metadata
@@ -231,6 +232,76 @@ SYSTEM_PROCESS_NAMES = {
 # Windows reserves low PIDs for kernel/system processes (e.g. "System" is PID 4);
 # on Unix even PID 1 can be an ordinary process, so names carry that role there.
 SYSTEM_PID_THRESHOLD = 5
+
+# The optional user config: `protect_ports` and `protect_processes` say what pkport must never
+# kill, the same way the system list does. Absent is the common case and protects nothing; a
+# malformed file warns once on stderr and protects nothing either, so it can never break the
+# tool. `XDG_CONFIG_HOME` is honoured where it is set.
+
+
+@dataclass(frozen=True)
+class UserProtection:
+    """What the user's config refuses to kill. Empty means the config protects nothing."""
+
+    ports: frozenset[int] = frozenset()
+    processes: frozenset[str] = frozenset()  # lowercased, like SYSTEM_PROCESS_NAMES
+
+
+# Read once per process: the picker checks protection on every render, and re-parsing a file
+# per row is waste. A test that writes a config resets this to None.
+_PROTECTION: UserProtection | None = None
+
+
+def config_file() -> Path:
+    """Where the optional config lives: $XDG_CONFIG_HOME/pkport/config.toml, else ~/.config."""
+    base = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(base) if base else Path.home() / ".config"
+    return root / "pkport" / "config.toml"
+
+
+def _config_problem(path: Path, problem: str) -> None:
+    """Say the config was ignored; on stderr so a JSON listing on stdout stays a document."""
+    click.echo(click.style(f"pkport: ignoring {path}: {problem}", fg="yellow"), err=True)
+
+
+def _read_protection(path: Path) -> UserProtection:
+    """Parse one config file. Missing protects nothing silently; malformed protects nothing loudly."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return UserProtection()
+    except OSError as error:
+        _config_problem(path, f"cannot be read ({error.strerror or error})")
+        return UserProtection()
+    try:
+        table = tomllib.loads(raw.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as error:
+        _config_problem(path, f"not valid TOML ({error})")
+        return UserProtection()
+    ports = table.get("protect_ports", [])
+    processes = table.get("protect_processes", [])
+    if not isinstance(ports, list) or not all(
+        isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535 for port in ports
+    ):
+        _config_problem(path, "protect_ports must be a list of port numbers between 1 and 65535")
+        return UserProtection()
+    if not isinstance(processes, list) or not all(
+        isinstance(name, str) and name.strip() for name in processes
+    ):
+        _config_problem(path, "protect_processes must be a list of process names")
+        return UserProtection()
+    return UserProtection(
+        ports=frozenset(ports),
+        processes=frozenset(name.strip().lower() for name in processes),
+    )
+
+
+def protection() -> UserProtection:
+    """The user's protection rules, read from the config file once per process."""
+    global _PROTECTION
+    if _PROTECTION is None:
+        _PROTECTION = _read_protection(config_file())
+    return _PROTECTION
 
 # Processes that front a container's published port. psutil reports the proxy, not the
 # workload, so the useful answer — which container — has to come from Docker itself.
@@ -783,7 +854,8 @@ class KillResult:
 
     message: str
     killed: list[int] = field(default_factory=list)
-    refused: int = 0
+    refused: int = 0  # system-level processes refused
+    user_refused: int = 0  # processes refused by the user's config
     denied: int = 0
     stalled: int = 0  # terminated, but still alive after the grace period
 
@@ -791,7 +863,7 @@ class KillResult:
     def exit_code(self) -> int:
         if self.killed:
             return EXIT_OK
-        if self.refused or self.denied or self.stalled:
+        if self.refused or self.user_refused or self.denied or self.stalled:
             return EXIT_BLOCKED
         return EXIT_NOTHING
 
@@ -805,12 +877,17 @@ def kill_row(row: Row) -> KillResult:
     terminated = []
     denied = 0
     refused = 0
+    user_refused = 0
     for pid in row.pids:
         try:
             proc = psutil.Process(pid)
             # the scan-time identity is stale (PID recycling); revalidate the live process
             if is_protected_process(proc):
                 refused += 1
+                continue
+            # the user's own rule is checked on the live process too, never on the scan alone
+            if is_user_protected(row, proc):
+                user_refused += 1
                 continue
             proc.terminate()
             terminated.append(proc)
@@ -834,18 +911,30 @@ def kill_row(row: Row) -> KillResult:
             suffix += f"; {len(alive)} process(es) still running"
         if refused:
             suffix += f"; {refused} system-level process(es) not killed"
+        if user_refused:
+            suffix += f"; {user_refused} protected by your config, not killed"
         message = f"Killed PID {', '.join(map(str, killed))} ({names}) on {ports_label(row).lower()}{suffix}"
     elif stalled:
         message = f"{ports_label(row)}: {stalled} process(es) still running after terminate()"
-    elif refused:
+    elif refused or user_refused:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
-        message = f"{ports_label(row)}: refused to kill {refused} system-level process(es){suffix}"
+        reasons = []
+        if refused:
+            reasons.append(f"{refused} system-level process(es)")
+        if user_refused:
+            reasons.append(f"{user_refused} process(es) protected by your config")
+        message = f"{ports_label(row)}: refused to kill {' and '.join(reasons)}{suffix}"
     elif denied:
         message = f"{ports_label(row)}: permission denied, {denied} process(es) not killed"
     else:
         message = f"{ports_label(row)}: process already gone"
     return KillResult(
-        message=message, killed=killed, refused=refused, denied=denied, stalled=stalled
+        message=message,
+        killed=killed,
+        refused=refused,
+        user_refused=user_refused,
+        denied=denied,
+        stalled=stalled,
     )
 
 
@@ -872,6 +961,66 @@ def system_warning(row: Row) -> str:
         f"⚠️  {ports_label(row)} is held by a system-level process ({names}). "
         "Killing it may crash or destabilize the operating system."
     )
+
+
+def _config_matches(row: Row) -> list[str]:
+    """The config rules that hit `row`, each naming its key and the entry it matched."""
+    rule = protection()
+    matched: list[str] = []
+    ports = sorted(set(row_ports(row)) & rule.ports)
+    if ports:
+        matched.append(f"protect_ports lists {', '.join(map(str, ports))}")
+    names = sorted({name for name in row.names if name.lower() in rule.processes})
+    if names:
+        matched.append(f"protect_processes lists {_printable(', '.join(names))}")
+    return matched
+
+
+def is_user_protected(row: Row, proc: psutil.Process | None = None) -> bool:
+    """True when the user's config protects `row` — by port, or by a process name.
+
+    With a live `proc` its name is re-read rather than trusting the scan-time one, as the
+    system rule does. A name that cannot be read counts as protected once any name rule
+    exists: the match cannot be ruled out, which is the fail-closed stance.
+    """
+    rule = protection()
+    if set(row_ports(row)) & rule.ports:
+        return True
+    if not rule.processes:
+        return False
+    if proc is None:
+        return any(name.lower() in rule.processes for name in row.names)
+    try:
+        return proc.name().lower() in rule.processes
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return True
+
+
+def is_protected_row(row: Row) -> bool:
+    """True when either the system rule or the user's config refuses this row."""
+    return is_system_process(row) or is_user_protected(row)
+
+
+def config_warning(row: Row) -> str | None:
+    """Why the user's config refuses `row`, naming the rule that matched and how to lift it."""
+    matched = _config_matches(row)
+    if not matched:
+        return None
+    return (
+        f"⚠️  {ports_label(row)} is protected by your config ({'; '.join(matched)}). "
+        f"Remove the entry from {config_file()} to allow killing it."
+    )
+
+
+def protection_warnings(row: Row) -> list[str]:
+    """Every reason `row` cannot be killed: the system rule, the user's config, or both."""
+    warnings: list[str] = []
+    if is_system_process(row):
+        warnings.append(system_warning(row))
+    config = config_warning(row)
+    if config is not None:
+        warnings.append(config)
+    return warnings
 
 
 def _columns(
@@ -938,7 +1087,7 @@ def _cells(row: Row, show_paths: bool, show_protocol: bool = False) -> list[str]
     names = _printable(", ".join(sorted(row.names))) or "?"
     containers = _printable(", ".join(sorted(row.containers)))
     label = f"{names} ({containers})" if containers else names
-    name_cell = f"{label} ⚠" if is_system_process(row) else label
+    name_cell = f"{label} ⚠" if is_protected_row(row) else label
     cpu = "?" if row.cpu is None else f"{row.cpu:.1f}%"
     ports_width = _columns(show_paths, isinstance(row, ProcessRow))[0][1]
     cells = [_ports_cell(row, ports_width), pids, name_cell, users, cpu]
@@ -1389,7 +1538,7 @@ def _blocked_rows(rows: Sequence[Row]) -> list[Row]:
             except psutil.AccessDenied:
                 blocked.append(row)
                 break
-            if is_protected_process(proc):
+            if is_protected_process(proc) or is_user_protected(row, proc):
                 blocked.append(row)
                 break
     return blocked
@@ -1413,6 +1562,7 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
         return results[0]
     killed = [pid for result in results for pid in result.killed]
     refused = sum(result.refused for result in results)
+    user_refused = sum(result.user_refused for result in results)
     denied = sum(result.denied for result in results)
     stalled = sum(result.stalled for result in results)
 
@@ -1423,6 +1573,8 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
     extras = []
     if refused:
         extras.append(f"{refused} system-level process(es) not killed")
+    if user_refused:
+        extras.append(f"{user_refused} protected by your config, not killed")
     if denied:
         extras.append(f"{denied} process(es) need elevated permissions")
     if stalled:
@@ -1430,7 +1582,12 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
     if extras:
         message += "; " + "; ".join(extras)
     return KillResult(
-        message=message, killed=killed, refused=refused, denied=denied, stalled=stalled
+        message=message,
+        killed=killed,
+        refused=refused,
+        user_refused=user_refused,
+        denied=denied,
+        stalled=stalled,
     )
 
 
@@ -1448,7 +1605,7 @@ def confirm_kill(rows: Sequence[Row]) -> bool | None:
 
 
 def confirm_exit_to_interactive() -> None:
-    """System-level rows are unkillable from the TUI: the only way out is back to the list."""
+    """Protected rows are unkillable from the TUI: the only way out is back to the list."""
     questionary.select(
         "Exit to interactive list?",
         choices=[questionary.Choice(title="Return to the interactive list", value=None)],
@@ -1549,11 +1706,12 @@ def interactive_tui(
         # fresh screen for the kill stage: banner, warning (if any), then the confirm prompt
         click.clear()
         print_banner(subtitle)
-        protected = [row for row in picked_rows if is_system_process(row)]
+        protected = [row for row in picked_rows if is_protected_row(row)]
         if protected:
             # refuse the whole batch: a partial kill here would be a surprise
             for row in protected:
-                click.echo(click.style(system_warning(row), fg="yellow"))
+                for warning in protection_warnings(row):
+                    click.echo(click.style(warning, fg="yellow"))
             confirm_exit_to_interactive()
             # the exit prompt shouldn't linger above the next list
             click.clear()
@@ -1727,9 +1885,14 @@ def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
     row = resolve_port(scan_ports(protocol=protocol), port, protocol)
     if row is None:
         return EXIT_NOTHING
-    if is_system_process(row):
-        click.echo(click.style(system_warning(row), fg="yellow"))
-        click.echo(click.style(f"Port {port}: refusing to kill a system-level process", fg="yellow"))
+    if is_protected_row(row):
+        for warning in protection_warnings(row):
+            click.echo(click.style(warning, fg="yellow"))
+        if is_system_process(row):
+            refusal = f"Port {port}: refusing to kill a system-level process"
+        else:
+            refusal = f"Port {port}: refusing to kill a process protected by your config"
+        click.echo(click.style(refusal, fg="yellow"))
         return EXIT_BLOCKED
     if not assume_yes:
         if not (sys.stdin.isatty() and sys.stdout.isatty()):

@@ -297,17 +297,25 @@ raise `KeyboardInterrupt` instead, which Click turns into a plain exit.
 
 Two independent layers, because the scan and the kill are separated in time:
 
-1. **At render time** — `is_system_process(row)` marks the row with ` ⚠` and blocks entry
-   into the kill path.
-2. **At kill time** — `is_protected_process(proc)` re-reads the *live* process and
-   re-checks identity before `terminate()`, so a PID recycled **by a system process**
-   cannot be killed. It **fails closed**: if the live name cannot be read, the process is
-   treated as protected. Note the limit — the check only recognises system names, so an
-   unrelated ordinary process that reuses the PID is still terminated.
+1. **At render time** — `is_protected_row(row)` (system rule or the user's config) marks the
+   row with ` ⚠` and blocks entry into the kill path.
+2. **At kill time** — `is_protected_process(proc)` and `is_user_protected(row, proc)` re-read
+   the *live* process and re-check identity before `terminate()`, so a PID recycled **by a
+   protected process** cannot be killed. They **fail closed**: if the live name cannot be
+   read, the process is treated as protected. Note the limit — the check only recognises
+   protected names, so an unrelated ordinary process that reuses the PID is still terminated.
 
 System identity is a name list (`SYSTEM_PROCESS_NAMES`, Windows + Unix init/supervisors)
 plus a low-PID heuristic that applies **only on Windows** (`SYSTEM_PID_THRESHOLD = 5`),
 because on Unix even PID 1 can be an ordinary process in a container.
+
+On top of that, the optional user config (`$XDG_CONFIG_HOME/pkport/config.toml`, else
+`~/.config/pkport/config.toml`) adds `protect_ports` and `protect_processes`, read once per
+process via `protection()` into a `UserProtection`. A row matches by port number or by
+case-insensitive process name; the two rules yield two different messages
+(`protection_warnings()` returns both when both apply), and a config refusal is counted in
+`KillResult.user_refused` so it is never reported as "system-level". A missing config
+protects nothing; a malformed one warns on stderr once and protects nothing either.
 
 ## Cross-platform notes
 
