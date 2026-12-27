@@ -79,7 +79,10 @@ def _api_get(path: str, token: str | None) -> object:
     )
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=60) as response:
+    # The request URL is API (a fixed https:// constant) plus a literal path, so
+    # it can never name file: or another scheme; the request is only ever sent
+    # over TLS with a timeout.
+    with urllib.request.urlopen(request, timeout=60) as response:  # nosec B310
         return json.load(response)
 
 
