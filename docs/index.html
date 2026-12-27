@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<meta name="description" content="pkport discovers and kills dev server ports from an interactive terminal picker or directly from the CLI.">
+<title>pkport — kill dev server ports from the terminal</title>
+<link rel="icon" href="../src/pkport/assets/logo.ico" type="image/x-icon">
+<style>
+/* Palette sampled from src/pkport/assets/logo.png: near-black #0A0E11 and cyan-blue #05EDF7. */
+:root {
+  color-scheme: dark;
+  --bg: #0A0E11;
+  --bg-soft: #0F151A;
+  --panel: #111A20;
+  --border: #1E2E36;
+  --text: #DCE9EE;
+  --muted: #8FA6B0;
+  --accent: #05EDF7;
+  --accent-ink: #04171A;
+  --code-bg: #0D1318;
+  --danger: #FFB454;
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+    --bg: #F7FAFB;
+    --bg-soft: #EEF5F7;
+    --panel: #FFFFFF;
+    --border: #C5D8DE;
+    --text: #0B1B21;
+    --muted: #44606B;
+    --accent: #076A73;
+    --accent-ink: #FFFFFF;
+    --code-bg: #F0F7F9;
+    --danger: #8A4B00;
+  }
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #F7FAFB;
+  --bg-soft: #EEF5F7;
+  --panel: #FFFFFF;
+  --border: #C5D8DE;
+  --text: #0B1B21;
+  --muted: #44606B;
+  --accent: #076A73;
+  --accent-ink: #FFFFFF;
+  --code-bg: #F0F7F9;
+  --danger: #8A4B00;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.skip-link {
+  position: absolute; left: -9999px; top: 0;
+  background: var(--accent); color: var(--accent-ink);
+  padding: 8px 14px; border-radius: 0 0 var(--radius) 0; z-index: 10;
+}
+.skip-link:focus { left: 0; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+header.top {
+  position: sticky; top: 0; z-index: 5;
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--border);
+}
+.top .wrap { display: flex; align-items: center; gap: 16px; min-height: 56px; flex-wrap: wrap; }
+.brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; color: var(--text); text-decoration: none; letter-spacing: .02em; }
+.brand img { width: 24px; height: 24px; border-radius: 5px; }
+nav.toc { display: flex; gap: 14px; flex-wrap: wrap; flex: 1; font-size: 14px; }
+nav.toc a { color: var(--muted); text-decoration: none; }
+nav.toc a:hover { color: var(--accent); }
+#theme-toggle {
+  background: transparent; color: var(--muted); border: 1px solid var(--border);
+  border-radius: 8px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer;
+}
+#theme-toggle:hover { color: var(--accent); border-color: var(--accent); }
+.hero { padding: 64px 0 40px; display: grid; grid-template-columns: 1.2fr .8fr; gap: 40px; align-items: center; }
+.hero > *, .grid > *, .card { min-width: 0; }
+pre { max-width: 100%; }
+.hero h1 { font-size: clamp(2rem, 5vw, 3.2rem); margin: 0 0 8px; letter-spacing: -.01em; }
+.hero .tagline { font-size: 1.2rem; color: var(--muted); margin: 0 0 26px; max-width: 46ch; }
+.hero .logo { justify-self: center; }
+.hero .logo img {
+  width: min(260px, 60vw); height: auto; border-radius: 18px;
+  box-shadow: 0 0 0 1px var(--border), 0 18px 50px rgba(5, 237, 247, .12);
+}
+@media (max-width: 760px) {
+  .hero { grid-template-columns: 1fr; padding-top: 40px; }
+  .hero .logo { order: -1; }
+}
+.pill-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 22px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 8px;
+  border: 1px solid var(--border); background: var(--panel);
+  border-radius: 999px; padding: 5px 14px; font-size: 14px; color: var(--text); text-decoration: none;
+}
+.pill strong { color: var(--accent); font-weight: 700; }
+.pill:hover { border-color: var(--accent); }
+pre, code { font-family: var(--mono); }
+pre {
+  background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 16px; overflow-x: auto; font-size: 14px; line-height: 1.55; margin: 0 0 14px;
+  position: relative;
+}
+code { font-size: .92em; }
+:not(pre) > code {
+  background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px;
+  padding: 1px 6px; overflow-wrap: anywhere;
+}
+.copy {
+  position: absolute; top: 8px; right: 8px;
+  background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+  border-radius: 6px; padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer;
+}
+.copy:hover { color: var(--accent); border-color: var(--accent); }
+section { padding: 32px 0; border-top: 1px solid var(--border); }
+section h2 { font-size: 1.6rem; margin: 0 0 6px; }
+section .lede { color: var(--muted); margin: 0 0 20px; max-width: 70ch; }
+h3 { font-size: 1.05rem; margin: 22px 0 8px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; }
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px;
+}
+.card h3 { margin: 0 0 6px; font-size: 1rem; }
+.card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+.card kbd, kbd {
+  font-family: var(--mono); font-size: 12.5px; background: var(--bg-soft);
+  border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; color: var(--text);
+}
+table { border-collapse: collapse; width: 100%; margin: 0 0 16px; font-size: 14.5px; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; }
+.table-scroll { overflow-x: auto; }
+figure { margin: 0 0 22px; }
+figure img {
+  display: block; width: 100%; height: auto; border-radius: var(--radius);
+  border: 1px solid var(--border); background: #0A0E11;
+}
+figcaption { color: var(--muted); font-size: 14px; padding-top: 8px; }
+ol.steps { counter-reset: step; list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+ol.steps li {
+  counter-increment: step; position: relative; padding: 10px 14px 10px 52px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+}
+ol.steps li::before {
+  content: counter(step); position: absolute; left: 14px; top: 10px;
+  width: 26px; height: 26px; border-radius: 50%;
+  background: var(--accent); color: var(--accent-ink);
+  display: grid; place-items: center; font-weight: 700; font-size: 13px;
+}
+details { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); margin: 0 0 10px; }
+summary { cursor: pointer; padding: 12px 16px; font-weight: 600; }
+summary:hover { color: var(--accent); }
+details > div { padding: 0 16px 14px; color: var(--muted); }
+.warn {
+  border-left: 3px solid var(--danger); background: var(--panel);
+  padding: 12px 16px; border-radius: 0 var(--radius) var(--radius) 0; margin: 0 0 14px;
+}
+.log-entry { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); padding: 14px 18px; margin: 0 0 14px; }
+.log-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+.log-head h3 { margin: 0; }
+.log-head time { color: var(--muted); font-size: 13px; }
+.log-tag { font-family: var(--mono); font-size: 13px; color: var(--accent); }
+.log-body { margin: 6px 0 0; padding-left: 20px; color: var(--muted); font-size: 14.5px; overflow-wrap: anywhere; }
+.log-body li { margin: 3px 0; }
+.commit { display: flex; gap: 10px; font-family: var(--mono); font-size: 13.5px; padding: 3px 0; overflow-wrap: anywhere; }
+.commit .sha { color: var(--accent); text-decoration: none; flex: none; }
+.commit .subject { color: var(--muted); word-break: break-word; }
+footer.foot { border-top: 1px solid var(--border); padding: 26px 0 40px; color: var(--muted); font-size: 14px; }
+footer.foot .wrap { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
+.muted { color: var(--muted); }
+ul.links { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+ul.links a { text-decoration: none; }
+ul.links a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="../src/pkport/assets/logo.png" alt="" width="24" height="24">pkport</a>
+    <nav class="toc" aria-label="Sections">
+      <a href="#see-it-run">See it run</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="#cli">CLI</a>
+      <a href="#keys">Keys</a>
+      <a href="#scripting">Scripting</a>
+      <a href="#safety">Safety</a>
+      <a href="#faq">FAQ</a>
+      <a href="#changelog">Changelog</a>
+    </nav>
+    <button id="theme-toggle" type="button" aria-label="Toggle light or dark theme">Theme</button>
+  </div>
+</header>
+
+<main id="main">
+<div class="wrap" id="top">
+  <section class="hero" style="border-top:0">
+    <div>
+      <h1>pkport</h1>
+      <p class="tagline">Discover and kill dev server ports — from an interactive terminal picker, or directly from the CLI.</p>
+      <pre><code>uv tool install git+https://github.com/agniveshtm/pkport.git@{{TAG}}</code><button class="copy" type="button" data-copy>Copy</button></pre>
+      <div class="pill-row">
+        <a class="pill" href="{{RELEASE_URL}}"><strong>{{VERSION_LABEL}}</strong> latest release &middot; {{RELEASE_DATE}}</a>
+        <a class="pill" href="{{EXE_URL}}"><strong>{{EXE_NAME}}</strong> {{EXE_SIZE}}</a>
+        <a class="pill" href="{{WHEEL_URL}}"><strong>wheel</strong> {{WHEEL_SIZE}}</a>
+        <a class="pill" href="{{RELEASES_URL}}">All releases</a>
+      </div>
+    </div>
+    <div class="logo">
+      <img src="../src/pkport/assets/logo.png" alt="pkport logo: cyan-blue lettering on a black background, the o drawn as an RJ45 jack" width="260" height="260">
+    </div>
+  </section>
+
+  <section id="see-it-run">
+    <h2>See it run</h2>
+    <p class="lede">Captured from a real terminal: pkport listing the three listeners of a project, the picker scoped to that project, and the filter narrowing the list as a query is typed.</p>
+    <figure>
+      <img src="screenshots/listing.png" alt="pkport -l --filter-cwd output: a table with PORT, PID, PROCESS, USER and CPU columns listing python.exe listeners on ports 3000, 5173 and 8080, marked [project]" loading="lazy">
+      <figcaption><code>pkport -l --filter-cwd</code> — the plain table, scoped to the current project.</figcaption>
+    </figure>
+    <figure>
+      <img src="screenshots/picker.png" alt="pkport's interactive picker: a bordered filter box at the top, a header row, and the three project rows with a pointer on the first row" loading="lazy">
+      <figcaption>The interactive picker, with <code>f</code> narrowing it to this project.</figcaption>
+    </figure>
+    <figure>
+      <img src="screenshots/picker-filter.png" alt="pkport's picker while typing a filter: the filter box shows a query of 51 and only the port 5173 row remains" loading="lazy">
+      <figcaption>Press <code>/</code> and type — the list narrows as you go.</figcaption>
+    </figure>
+  </section>
+
+  <section id="how-it-works">
+    <h2>How it works</h2>
+    <p class="lede">One scan feeds both the picker and the table; the kill stage is reached only after a row is chosen and the guardrail has cleared it.</p>
+    <ol class="steps">
+      <li><strong>Scan</strong> — listening TCP sockets (or UDP with <code>--protocol</code>) are collected and resolved to their owning processes.</li>
+      <li><strong>Pick or list</strong> — choose a row in the interactive picker, or read the plain table with <code>-l</code>, or machine output with <code>--json</code>.</li>
+      <li><strong>Confirm</strong> — unless <code>-y</code> is passed, pkport asks before terminating anything.</li>
+      <li><strong>Kill</strong> — the owning process(es) are terminated, with a protection check re-run against the live process first.</li>
+      <li><strong>Rescan</strong> — the picker redraws and the list refreshes on a timer, so a port that vanished or appeared shows up on its own.</li>
+    </ol>
+    <p class="muted">Non-interactive paths: <code>pkport -l</code> lists ports and exits; <code>pkport -k PORT [-y]</code> kills a specific port.</p>
+  </section>
+
+  <section id="features">
+    <h2>Features</h2>
+    <div class="grid">
+      <div class="card"><h3>Auto-discovery</h3><p>Scans listening TCP ports (UDP with <code>--protocol</code>) and resolves the owning process names.</p></div>
+      <div class="card"><h3>Interactive TUI</h3><p>Pick a port from a searchable menu, confirm, and kill it without leaving the terminal.</p></div>
+      <div class="card"><h3>Live list, live CPU</h3><p>The picker rescans every couple of seconds; the CPU column re-reads too, so a runaway process shows up without relaunching.</p></div>
+      <div class="card"><h3>Grouped view (<kbd>g</kbd>)</h3><p>Collapse ports held by the same process into one row — an editor holding six ports takes one line.</p></div>
+      <div class="card"><h3>Batch kill (<kbd>space</kbd> then <kbd>Enter</kbd>)</h3><p>Mark several rows and kill them after a single confirmation.</p></div>
+      <div class="card"><h3>Type to filter (<kbd>/</kbd>)</h3><p>Narrow the list as you type, matching ports, process names, users and container names.</p></div>
+      <div class="card"><h3>Project scoping (<kbd>f</kbd> / <code>--filter-cwd</code>)</h3><p>Keep only the servers started from the current project. Fails open when nothing matches.</p></div>
+      <div class="card"><h3>Container names</h3><p>A port published by a container shows the container's name beside the proxy process that owns it.</p></div>
+      <div class="card"><h3>Path column (<kbd>p</kbd>)</h3><p>Toggle each process's executable path, to tell two same-named processes apart.</p></div>
+      <div class="card"><h3>Kill by port (<kbd>a</kbd> / <code>-k</code>)</h3><p>Type a custom port in the picker, or pass <code>-k PORT</code> on the command line.</p></div>
+      <div class="card"><h3>Safe by default</h3><p>Asks for confirmation before killing, with <code>-y</code> to bypass.</p></div>
+      <div class="card"><h3>Protected by you</h3><p>An optional config lists ports and process names pkport must never kill; <code>-y</code> does not override it.</p></div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <p class="lede">Needs Python {{PYTHON_REQUIRES}} and Git for the <code>git+https://</code> commands, plus one of <code>uv</code>, <code>pipx</code> or <code>pip</code>. The <code>.exe</code> needs neither Python nor Git.</p>
+
+    <h3>uv tool (recommended)</h3>
+    <pre><code>uv tool install git+https://github.com/agniveshtm/pkport.git
+pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
+    <p class="muted">For reproducible installs, pin to the release tag: <code>git+https://github.com/agniveshtm/pkport.git@{{TAG}}</code></p>
+
+    <h3>pipx</h3>
+    <pre><code>pipx install git+https://github.com/agniveshtm/pkport.git
+pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
+
+    <h3>pip</h3>
+    <pre><code>pip install git+https://github.com/agniveshtm/pkport.git
+pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
+
+    <h3>Wheel</h3>
+    <p class="muted">Download <a href="{{WHEEL_URL}}">{{WHEEL_NAME}}</a> ({{WHEEL_SIZE}}) from the <a href="{{RELEASE_URL}}">{{VERSION_LABEL}} release</a>, then:</p>
+    <pre><code>uv tool install ./{{WHEEL_NAME}}</code><button class="copy" type="button" data-copy>Copy</button></pre>
+
+    <h3>Windows executable</h3>
+    <p class="muted">Download <a href="{{EXE_URL}}">{{EXE_NAME}}</a> ({{EXE_SIZE}}) and run it directly — no Python installation required.</p>
+
+    <h3>Source distribution</h3>
+    <p class="muted"><a href="{{SDIST_URL}}">{{SDIST_NAME}}</a> ({{SDIST_SIZE}}) is attached to the same release.</p>
+
+    <h3>From source</h3>
+    <pre><code>git clone https://github.com/agniveshtm/pkport.git
+cd pkport
+uv sync
+uv run pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
+
+    <h3>Updating and uninstalling</h3>
+    <pre><code>uv tool list                         # check the installed version
+uv tool upgrade pkport               # update to the latest release
+uv tool install --force git+https://github.com/agniveshtm/pkport.git@{{TAG}}   # pin a release
+uv tool uninstall pkport             # remove it</code><button class="copy" type="button" data-copy>Copy</button></pre>
+  </section>
+
+  <section id="cli">
+    <h2>CLI reference</h2>
+    <div class="table-scroll">
+    <table>
+      <thead><tr><th>Flag</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>pkport</code></td><td>Launch the interactive picker (or print the plain list when stdout is not a terminal)</td></tr>
+        <tr><td><code>--list</code>, <code>-l</code></td><td>List listening ports with PID and process name</td></tr>
+        <tr><td><code>--protocol P</code></td><td>Socket type to scan: <code>tcp</code> (default), <code>udp</code>, or <code>all</code></td></tr>
+        <tr><td><code>--filter-cwd</code></td><td>Keep only processes whose working directory or executable is in this project</td></tr>
+        <tr><td><code>--json</code></td><td>Print the listing as JSON, always taking the non-interactive path</td></tr>
+        <tr><td><code>--sort KEY</code></td><td>Order the listing and the picker's initial order: <code>port</code> (default), <code>cpu</code>, <code>name</code></td></tr>
+        <tr><td><code>--paths</code></td><td>Include each process's executable path</td></tr>
+        <tr><td><code>--wait PORT</code></td><td>Block until nothing is listening on PORT, then exit 0</td></tr>
+        <tr><td><code>--timeout N</code></td><td>Give up waiting after N seconds; exits 3</td></tr>
+        <tr><td><code>--kill PORT</code>, <code>-k PORT</code></td><td>Kill the process listening on PORT</td></tr>
+        <tr><td><code>-y</code>, <code>--yes</code></td><td>Skip the confirmation prompt (used with <code>--kill</code>)</td></tr>
+        <tr><td><code>--version</code></td><td>Print the installed version</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="muted">Example: <code>pkport -k 8080 -y</code> — kill whatever is on port 8080, no questions asked.</p>
+
+    <h3>Exit codes</h3>
+    <p class="muted"><code>--kill</code> and <code>--wait</code> report the outcome through the exit code, so scripts can branch on it:</p>
+    <div class="table-scroll">
+    <table>
+      <thead><tr><th>Code</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>0</code></td><td>A process was terminated (or <code>--wait</code> saw the port free)</td></tr>
+        <tr><td><code>1</code></td><td>Nothing to kill — not listening, no PID, or already gone</td></tr>
+        <tr><td><code>2</code></td><td>Found but not killed — protected, permission denied, declined, or no terminal for confirmation</td></tr>
+        <tr><td><code>3</code></td><td><code>--wait</code> reached its timeout: the port was still listening</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section id="keys">
+    <h2>TUI keybindings</h2>
+    <div class="table-scroll">
+    <table>
+      <thead><tr><th>Key</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td><kbd>&uarr;</kbd> / <kbd>&darr;</kbd></td><td>Move through the port list</td></tr>
+        <tr><td><kbd>space</kbd></td><td>Mark the highlighted row for a batch kill</td></tr>
+        <tr><td><kbd>Enter</kbd></td><td>Kill the marked rows, or the highlighted one</td></tr>
+        <tr><td><kbd>p</kbd></td><td>Toggle the process executable path column</td></tr>
+        <tr><td><kbd>g</kbd></td><td>Group ports by process (and back)</td></tr>
+        <tr><td><kbd>f</kbd></td><td>Show only rows belonging to this project (and back)</td></tr>
+        <tr><td><kbd>/</kbd></td><td>Filter — type to narrow, <kbd>Enter</kbd> stops typing, <kbd>Esc</kbd> clears</td></tr>
+        <tr><td><kbd>r</kbd></td><td>Rescan and redraw now (the list also self-refreshes)</td></tr>
+        <tr><td><kbd>a</kbd></td><td>Kill a custom port (prompts for the number)</td></tr>
+        <tr><td><kbd>q</kbd></td><td>Quit the picker</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section id="scripting">
+    <h2>Scripting</h2>
+    <p class="lede">Everything the picker shows is available to a script: a JSON listing, deterministic ordering, and a wait loop that reports through its exit code.</p>
+
+    <h3><code>--json</code></h3>
+    <pre><code>pkport -l --json | jq '.[] | select(.port == 3000)'
+pkport -l --json --paths | jq -r '.[] | [.port, .names[0], .paths[0]] | @tsv'</code><button class="copy" type="button" data-copy>Copy</button></pre>
+    <pre><code>[
+  {
+    "port": 3000,
+    "pids": [111],
+    "names": ["node"],
+    "users": ["agniv"],
+    "cpu": 1.5
+  }
+]</code><button class="copy" type="button" data-copy>Copy</button></pre>
+    <div class="table-scroll">
+    <table>
+      <thead><tr><th>Field</th><th>Type</th><th>Notes</th></tr></thead>
+      <tbody>
+        <tr><td><code>port</code></td><td>number</td><td>the listening port</td></tr>
+        <tr><td><code>protocol</code></td><td>string</td><td><code>tcp</code> or <code>udp</code>; only with <code>--protocol all</code>, omitted otherwise</td></tr>
+        <tr><td><code>pids</code></td><td>number[]</td><td>every pid holding the port, sorted</td></tr>
+        <tr><td><code>names</code></td><td>string[]</td><td>process names, sorted</td></tr>
+        <tr><td><code>users</code></td><td>string[]</td><td>process owners, sorted</td></tr>
+        <tr><td><code>cpu</code></td><td>number or <code>null</code></td><td>summed over the row's pids; <code>null</code> when it could not be read</td></tr>
+        <tr><td><code>paths</code></td><td>string[]</td><td>only with <code>--paths</code>, omitted otherwise</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="muted">Two rules the shape follows on purpose:</p>
+    <ul>
+      <li><strong>A set is a list, never <code>null</code>.</strong> Nothing readable is an empty list, which keeps a process genuinely named <code>?</code> distinguishable from one whose name was denied. Only <code>cpu</code> is nullable, because "could not read it" and "read it as <code>0.0</code>" are different facts.</li>
+      <li><strong>Presentation does not leak.</strong> Column order, padding and the <code>&#9888;</code> marker belong to the table renderer; the payload is built from the row model.</li>
+    </ul>
+    <p class="muted"><code>--kill</code> is not JSON: it reports through its exit code, so <code>-k</code> with <code>--json</code> is a usage error rather than a silent mix of formats.</p>
+
+    <h3><code>--sort</code></h3>
+    <div class="table-scroll">
+    <table>
+      <thead><tr><th>Key</th><th>Order</th></tr></thead>
+      <tbody>
+        <tr><td><code>port</code> (default)</td><td>ascending</td></tr>
+        <tr><td><code>cpu</code></td><td>descending, with unreadable samples <strong>last</strong></td></tr>
+        <tr><td><code>name</code></td><td>case-insensitive process name, then port</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="muted">Every key breaks ties by port ascending (then protocol), so a list sorted by CPU does not reshuffle itself between scans. An unreadable sample sorts last rather than as <code>0.0</code>, because a denied read is not an idle process.</p>
+
+    <h3><code>--wait</code> and <code>--timeout</code></h3>
+    <pre><code>pkport --wait 8000 &amp;&amp; python manage.py runserver      # start once it clears
+pkport --wait 8000 --timeout 30 || echo "still busy"  # give up loudly instead of hanging
+pkport --wait 8000 --kill 8000 -y &amp;&amp; python manage.py runserver</code><button class="copy" type="button" data-copy>Copy</button></pre>
+    <p class="muted"><code>--wait PORT</code> blocks until nothing is listening on that port, then exits <code>0</code>. It is a poll loop, not a reservation — the port is never bound or held — so what it guarantees is that the port was observably clear at exit time. <code>--timeout N</code> is a ceiling, not a duration: the command returns the moment the port frees and only spends N seconds if it never does. Give <code>--kill</code> the same port to free the holder first; progress is drawn only on a terminal, so a pipe captures nothing.</p>
+
+    <h3>UDP and <code>--protocol</code></h3>
+    <pre><code>pkport -l --protocol udp          # UDP only, same columns as TCP
+pkport -l --protocol all          # both, with a PROTO column</code><button class="copy" type="button" data-copy>Copy</button></pre>
+    <p class="muted">UDP has no listening state, so a socket with a peer address is treated as a client on an ephemeral port and left out. The default stays <code>tcp</code>. A port number is not an identity across protocols: with <code>--protocol all</code> a TCP and a UDP owner of one number render as two rows and <code>--json</code> gains a <code>protocol</code> field. <code>--kill</code> and <code>--wait</code> act on one port, so they need one protocol — <code>--protocol all</code> is a usage error there.</p>
+  </section>
+
+  <section id="safety">
+    <h2>Safety &amp; permissions</h2>
+    <div class="warn">
+      <p><strong>Protection comes first.</strong> System-level processes are marked <code>&#9888;</code> and refused in the picker and with <code>-k</code>; your own config can protect more. <code>-y</code> skips the confirmation prompt but never lifts protection.</p>
+    </div>
+    <ul>
+      <li><strong>Confirmation before killing.</strong> Every kill asks first, unless <code>-y</code> is passed; a batch kill asks once.</li>
+      <li><strong>System-process guard.</strong> A built-in list of OS process names, plus a low-PID rule on Windows, marks rows that must not be killed. The check is re-run against the live process at kill time, so a recycled PID cannot slip a system process through.</li>
+      <li><strong>Protected by your config.</strong> An optional <code>config.toml</code> (<code>$XDG_CONFIG_HOME/pkport/config.toml</code>, else <code>~/.config/pkport/config.toml</code>) lists <code>protect_ports</code> and <code>protect_processes</code>; a matching row is refused everywhere and reports which rule matched.</li>
+      <li><strong>Blocked reads show <code>?</code>.</strong> When the OS denies a process's owner, path or CPU sample, the affected column shows <code>?</code> rather than dropping the row; killing may then need elevated admin/root privileges.</li>
+      <li><strong>macOS socket table.</strong> There macOS refuses the socket table to an unprivileged process; pkport falls back to <code>lsof</code>, lists the connections that user may see (also the only ones they could kill), and says the list is partial — a warning above the table, a marker in the picker header, and a note on stderr under <code>--json</code>.</li>
+    </ul>
+  </section>
+
+  <section id="faq">
+    <h2>FAQ</h2>
+    <details>
+      <summary>Do I need Python installed?</summary>
+      <div><p>Only for the package installs — pkport targets Python {{PYTHON_REQUIRES}} and depends on {{DEPENDENCIES}}. The Windows <code>{{EXE_NAME}}</code> is a standalone executable and needs no Python at all.</p></div>
+    </details>
+    <details>
+      <summary>Which platforms does it run on?</summary>
+      <div><p>Linux, macOS and Windows. The CI matrix runs the suite on all three.</p></div>
+    </details>
+    <details>
+      <summary>Is killing a process safe?</summary>
+      <div><p>pkport asks before terminating anything, refuses system-level and config-protected rows, and re-checks the live process before it terminates it. You can always pass <code>-y</code> to skip the prompt for a script, but protection still applies.</p></div>
+    </details>
+    <details>
+      <summary>Does it work in CI or when piped?</summary>
+      <div><p>Yes. When stdout is not a terminal, <code>pkport</code> prints the plain list instead of the picker. <code>--json</code> gives machine-readable output, and <code>-k</code>/<code>--wait</code> report through exit codes 0–3.</p></div>
+    </details>
+    <details>
+      <summary>How do I stop pkport from killing my database?</summary>
+      <div><p>Add its port or process to <code>config.toml</code>: <code>protect_ports = [5432]</code> or <code>protect_processes = ["postgres"]</code>. Protected rows are refused even with <code>-y</code>.</p></div>
+    </details>
+    <details>
+      <summary>Where does pkport keep state?</summary>
+      <div><p>Nowhere. There is no daemon, no history and no config unless you create one; the optional <code>config.toml</code> is the only file it reads.</p></div>
+    </details>
+  </section>
+
+  <section id="explore">
+    <h2>Explore</h2>
+    <p class="lede">The sources of truth behind this page — link out rather than copy.</p>
+    <ul class="links">
+      <li><a href="{{REPO_URL}}#readme">README</a> — features, install and usage</li>
+      <li><a href="{{REPO_URL}}/blob/main/docs/PRD.md">PRD</a> — what is being built, for whom, and what is out of scope</li>
+      <li><a href="{{REPO_URL}}/blob/main/docs/ARCHITECTURE.md">ARCHITECTURE</a> — modules, data flow, key design choices</li>
+      <li><a href="{{REPO_URL}}/blob/main/docs/DECISIONS.md">DECISIONS</a> — the lightweight ADR log</li>
+      <li><a href="{{REPO_URL}}/blob/main/docs/timeline.md">timeline</a> — chronological progress log</li>
+      <li><a href="{{RELEASES_URL}}">Releases</a> — every published version and its downloads</li>
+      <li><a href="{{REPO_URL}}/issues">Issues</a> — bugs and feature requests</li>
+    </ul>
+  </section>
+
+  <section id="changelog">
+    <h2>Changelog</h2>
+    <p class="lede">{{RELEASE_COUNT}} published releases, newest first, generated from GitHub at build time.</p>
+    {{CHANGELOG_ENTRIES}}
+
+    <h3>Recent commits <span class="muted">({{COMMIT_COUNT}})</span></h3>
+    <div class="commits">
+{{COMMITS}}
+    </div>
+  </section>
+</div>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <span>pkport {{VERSION_LABEL}} &middot; MIT License</span>
+    <span>Built {{BUILD_DATE}} from the release and the repositories' own facts.</span>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var root = document.documentElement;
+  var toggle = document.getElementById("theme-toggle");
+  var saved = null;
+  try { saved = window.localStorage.getItem("pkport-theme"); } catch (e) { saved = null; }
+  if (saved === "light" || saved === "dark") { root.setAttribute("data-theme", saved); }
+  if (toggle) {
+    toggle.addEventListener("click", function () {
+      var current = root.getAttribute("data-theme");
+      var isDark = current ? current === "dark"
+        : !window.matchMedia("(prefers-color-scheme: light)").matches;
+      var next = isDark ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try { window.localStorage.setItem("pkport-theme", next); } catch (e) { /* private mode */ }
+    });
+  }
+  var buttons = document.querySelectorAll("[data-copy]");
+  for (var i = 0; i < buttons.length; i++) {
+    (function (button) {
+      button.addEventListener("click", function () {
+        var code = button.previousElementSibling;
+        if (!code) { return; }
+        var text = code.textContent || "";
+        var done = function () {
+          button.textContent = "Copied";
+          window.setTimeout(function () { button.textContent = "Copy"; }, 1200);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done, function () { /* ignored */ });
+        }
+      });
+    })(buttons[i]);
+  }
+})();
+</script>
+</body>
+</html>

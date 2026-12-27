@@ -9,5 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
+# Generated site output (scripts/build-site.py)
+_site/
+site-facts.json
+
 # Mimocode
 .mimocode
