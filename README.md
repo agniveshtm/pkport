@@ -15,6 +15,8 @@
 
 Discover and kill dev server ports from an interactive terminal picker or directly via CLI flags.
 
+**Website & downloads:** [agniveshtm.github.io/pkport](https://agniveshtm.github.io/pkport/)
+
 ## Features
 
 - **Auto-discovery** — scans listening TCP ports (UDP with `--protocol`) and resolves the owning process names.
