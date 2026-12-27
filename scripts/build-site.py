@@ -31,19 +31,20 @@ from __future__ import annotations
 
 import argparse
 import html
+import http.client
 import json
 import os
 import re
 import shutil
 import sys
 import tomllib
-import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPO = "agniveshtm/pkport"
-API = f"https://api.github.com/repos/{REPO}"
+API_HOST = "api.github.com"
+API_ROOT = f"/repos/{REPO}"
 RELEASES_URL = f"https://github.com/{REPO}/releases"
 REPO_URL = f"https://github.com/{REPO}"
 DEFAULT_TEMPLATE = REPO_ROOT / "docs" / "index.html"
@@ -70,20 +71,23 @@ class SiteError(RuntimeError):
 
 
 def _api_get(path: str, token: str | None) -> object:
-    request = urllib.request.Request(
-        API + path,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "pkport-site-builder",
-        },
-    )
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "pkport-site-builder",
+    }
     if token:
-        request.add_header("Authorization", f"Bearer {token}")
-    # The request URL is API (a fixed https:// constant) plus a literal path, so
-    # it can never name file: or another scheme; the request is only ever sent
-    # over TLS with a timeout.
-    with urllib.request.urlopen(request, timeout=60) as response:  # nosec B310
-        return json.load(response)
+        headers["Authorization"] = f"Bearer {token}"
+    # HTTPSConnection pins the scheme by construction and never follows a
+    # redirect, so the token cannot be replayed to a URL the API did not answer.
+    connection = http.client.HTTPSConnection(API_HOST, timeout=60)
+    try:
+        connection.request("GET", API_ROOT + path, headers=headers)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise SiteError(f"the GitHub API answered {response.status} for {path}")
+        return json.loads(response.read())
+    finally:
+        connection.close()
 
 
 def load_github_data(token: str | None, data_file: Path | None) -> dict:
