@@ -21,9 +21,12 @@
   --accent-ink: #04171A;
   --code-bg: #0D1318;
   --danger: #FFB454;
-  --radius: 10px;
+  --radius: 8px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --gutter: clamp(18px, 4vw, 64px);
+  --shell-max: 1760px;
+  --measure: 70ch;
 }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
@@ -54,7 +57,7 @@
   --danger: #8A4B00;
 }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
+html { scroll-behavior: smooth; scroll-padding-top: 74px; }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
@@ -66,7 +69,7 @@ body {
   font: 16px/1.6 var(--sans);
   -webkit-font-smoothing: antialiased;
 }
-a { color: var(--accent); }
+a { color: var(--accent); text-underline-offset: 2px; }
 a:hover { text-decoration-thickness: 2px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .skip-link {
@@ -75,180 +78,297 @@ a:hover { text-decoration-thickness: 2px; }
   padding: 8px 14px; border-radius: 0 0 var(--radius) 0; z-index: 10;
 }
 .skip-link:focus { left: 0; }
-.wrap { max-width: 1080px; margin: 0 auto; padding: 0 20px; }
+.muted { color: var(--muted); }
+
+/* Full-bleed shell: a sticky contents rail uses the left gutter, the content
+   column takes the rest. Prose keeps a reading measure; tables, code, captures
+   and spec cells use the full column. */
+.bar, .shell, footer.foot .bar {
+  width: 100%; max-width: var(--shell-max); margin-inline: auto; padding-inline: var(--gutter);
+}
 header.top {
   position: sticky; top: 0; z-index: 5;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border);
 }
-.top .wrap { display: flex; align-items: center; gap: 16px; min-height: 56px; flex-wrap: wrap; }
-.brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; color: var(--text); text-decoration: none; letter-spacing: .02em; }
+.bar { display: flex; align-items: center; gap: 12px; min-height: 58px; }
+.brand { display: inline-flex; align-items: center; gap: 9px; font-weight: 700; color: var(--text); text-decoration: none; letter-spacing: .01em; margin-right: auto; }
 .brand img { width: 24px; height: 24px; border-radius: 5px; }
-nav.toc { display: flex; gap: 14px; flex-wrap: wrap; flex: 1; font-size: 14px; }
-nav.toc a { color: var(--muted); text-decoration: none; }
-nav.toc a:hover { color: var(--accent); }
 #theme-toggle {
   background: transparent; color: var(--muted); border: 1px solid var(--border);
-  border-radius: 8px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer;
+  border-radius: 8px; min-height: 36px; padding: 6px 12px; font: inherit; font-size: 13.5px; cursor: pointer;
 }
 #theme-toggle:hover { color: var(--accent); border-color: var(--accent); }
-.hero { padding: 64px 0 40px; display: grid; grid-template-columns: 1.2fr .8fr; gap: 40px; align-items: center; }
-.hero > *, .grid > *, .card { min-width: 0; }
-pre { max-width: 100%; }
-.hero h1 { font-size: clamp(2rem, 5vw, 3.2rem); margin: 0 0 8px; letter-spacing: -.01em; }
-.hero .tagline { font-size: 1.2rem; color: var(--muted); margin: 0 0 26px; max-width: 46ch; }
-.hero .logo { justify-self: center; }
-.hero .logo img {
-  width: min(260px, 60vw); height: auto; border-radius: 18px;
-  box-shadow: 0 0 0 1px var(--border), 0 18px 50px rgba(5, 237, 247, .12);
+.drawer > summary {
+  list-style: none; cursor: pointer; border: 1px solid var(--border); border-radius: 8px;
+  min-height: 36px; display: flex; align-items: center; padding: 6px 12px; font-size: 13.5px; color: var(--muted);
 }
-@media (max-width: 760px) {
-  .hero { grid-template-columns: 1fr; padding-top: 40px; }
-  .hero .logo { order: -1; }
+.drawer > summary::-webkit-details-marker { display: none; }
+.drawer > summary::after { content: "+"; font-family: var(--mono); margin-left: 8px; color: var(--accent); }
+.drawer[open] > summary { color: var(--accent); border-color: var(--accent); }
+.drawer > summary:hover { color: var(--text); }
+.drawer nav {
+  position: absolute; left: 0; right: 0; top: 100%; background: var(--bg);
+  border-bottom: 1px solid var(--border); padding: 10px var(--gutter) 20px;
+  columns: 2; column-gap: 28px;
 }
-.pill-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 22px; }
-.pill {
-  display: inline-flex; align-items: center; gap: 8px;
-  border: 1px solid var(--border); background: var(--panel);
-  border-radius: 999px; padding: 5px 14px; font-size: 14px; color: var(--text); text-decoration: none;
+.drawer nav a { display: block; padding: 8px 0; color: var(--muted); text-decoration: none; font-size: 15px; break-inside: avoid; }
+.drawer nav a:hover { color: var(--accent); }
+@media (min-width: 1180px) { .drawer { display: none; } }
+
+.shell { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; }
+@media (min-width: 1180px) {
+  .shell { grid-template-columns: 208px minmax(0, 1fr); column-gap: clamp(24px, 3vw, 56px); }
 }
-.pill strong { color: var(--accent); font-weight: 700; }
-.pill:hover { border-color: var(--accent); }
+.col { min-width: 0; counter-reset: sec; }
+section :is(.hero-main, .facts, .grid, .duo, .capture-grid, .faq, .commits, ol.steps, ul.links, ul) > * { min-width: 0; }
+.rail {
+  display: none; position: sticky; top: 58px; align-self: start;
+  padding: 84px 22px 40px 0; border-right: 1px solid var(--border);
+  max-height: calc(100vh - 58px); overflow-y: auto;
+}
+@media (min-width: 1180px) { .rail { display: block; } }
+.rail p {
+  font-family: var(--mono); font-size: 11px; letter-spacing: .12em; text-transform: uppercase;
+  color: var(--muted); margin: 0 0 14px;
+}
+.rail ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 1px; }
+.rail a {
+  display: flex; gap: 12px; align-items: baseline; padding: 7px 0 7px 14px;
+  border-left: 1px solid transparent; color: var(--muted); text-decoration: none; font-size: 14px; line-height: 1.35;
+}
+.rail a .n { font-family: var(--mono); font-size: 11.5px; flex: none; }
+.rail a:hover { color: var(--text); }
+.rail a[aria-current="true"] { color: var(--text); border-left-color: var(--accent); }
+.rail a[aria-current="true"] .n { color: var(--accent); }
+
+.col > section { padding: clamp(28px, 3vw, 42px) 0; border-top: 1px solid var(--border); }
+.col > section + section { counter-increment: sec; }
+.col > section:first-child { border-top: 0; padding-top: clamp(24px, 3vw, 40px); }
+section h2 {
+  font-size: clamp(1.5rem, 2.3vw, 2rem); line-height: 1.15; letter-spacing: -.018em;
+  margin: 0 0 10px; text-wrap: balance;
+}
+.col > section + section h2::before {
+  content: counter(sec, decimal-leading-zero);
+  display: block; font-family: var(--mono); font-size: 12px; font-weight: 500;
+  letter-spacing: .1em; color: var(--accent); margin-bottom: 8px;
+}
+section .lede { color: var(--muted); margin: 0 0 22px; max-width: 62ch; }
+h3 { font-size: 1.02rem; margin: 20px 0 8px; letter-spacing: -.005em; }
+.tag {
+  font-family: var(--mono); font-size: 11.5px; font-weight: 500; letter-spacing: .09em;
+  text-transform: uppercase; color: var(--accent); margin-left: 10px;
+}
+section > p, section > ul, section > ol, section > div.warn { max-width: var(--measure); }
+section > .table-scroll, section > .grid, section > .duo, section > .faq {
+  max-width: min(100%, 1120px);
+}
+
+/* Hero: type-forward, with the release facts as a hairline spec strip. */
+.hero-main { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: clamp(28px, 4vw, 56px); align-items: center; }
+@media (max-width: 860px) {
+  .hero-main { grid-template-columns: 1fr; }
+  .hero-logo { order: -1; }
+}
+.hero h1 { font-size: clamp(2.6rem, 6.5vw, 4.4rem); line-height: .98; letter-spacing: -.03em; margin: 0 0 14px; }
+.hero .tagline { font-size: clamp(1.1rem, 1.4vw, 1.32rem); line-height: 1.45; color: var(--muted); margin: 0 0 28px; max-width: 42ch; }
+.hero-logo { justify-self: end; }
+.hero-logo img {
+  display: block; width: min(300px, 46vw); height: auto;
+  border-radius: 16px; border: 1px solid var(--border);
+}
+.facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 168px), 1fr));
+  margin: clamp(28px, 4vw, 44px) 0 0; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+}
+.facts > div { padding: 12px 18px 12px 0; }
+@media (min-width: 760px) { .facts > div + div { border-left: 1px solid var(--border); padding-left: 18px; } }
+.facts dt {
+  font-family: var(--mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase;
+  color: var(--muted); margin-bottom: 4px;
+}
+.facts dd { margin: 0; font-size: 15px; }
+.facts dd a { text-decoration: none; }
+.facts dd a:hover { text-decoration: underline; }
+
 pre, code { font-family: var(--mono); }
 pre {
+  position: relative; max-width: min(100%, 1000px);
   background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 14px 16px; overflow-x: auto; font-size: 14px; line-height: 1.55; margin: 0 0 14px;
-  position: relative;
+  padding: 13px 16px; overflow-x: auto; font-size: 13.5px; line-height: 1.55; margin: 0 0 14px;
 }
 code { font-size: .92em; }
 :not(pre) > code {
-  background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px;
-  padding: 1px 6px; overflow-wrap: anywhere;
+  background: var(--code-bg); border: 1px solid var(--border); border-radius: 5px;
+  padding: 1px 5px; overflow-wrap: anywhere;
 }
+code[data-prompt]::before { content: attr(data-prompt); color: var(--muted); }
 .copy {
   position: absolute; top: 8px; right: 8px;
   background: var(--panel); color: var(--muted); border: 1px solid var(--border);
-  border-radius: 6px; padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer;
+  border-radius: 6px; padding: 3px 9px; font: inherit; font-size: 12px; cursor: pointer;
 }
 .copy:hover { color: var(--accent); border-color: var(--accent); }
-section { padding: 32px 0; border-top: 1px solid var(--border); }
-section h2 { font-size: 1.6rem; margin: 0 0 6px; }
-section .lede { color: var(--muted); margin: 0 0 20px; max-width: 70ch; }
-h3 { font-size: 1.05rem; margin: 22px 0 8px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 14px; }
-.card {
-  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 16px 18px;
-}
-.card h3 { margin: 0 0 6px; font-size: 1rem; }
-.card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+
+/* Hairline spec cells instead of boxes: features, steps, safety, explore. */
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 248px), 1fr)); column-gap: clamp(20px, 2.6vw, 40px); }
+.card { border-top: 1px solid var(--border); padding: 12px 0 16px; }
+.card h3 { margin: 0 0 6px; font-size: .98rem; font-weight: 650; }
+.card p { margin: 0; color: var(--muted); font-size: 14.5px; line-height: 1.55; }
 .card kbd, kbd {
   font-family: var(--mono); font-size: 12.5px; background: var(--bg-soft);
   border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px; color: var(--text);
 }
-table { border-collapse: collapse; width: 100%; margin: 0 0 16px; font-size: 14.5px; }
-th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-th { color: var(--muted); font-weight: 600; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; }
-.table-scroll { overflow-x: auto; }
-figure { margin: 0 0 22px; }
+ol.steps { counter-reset: step; list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); column-gap: clamp(24px, 3vw, 48px); max-width: none; }
+ol.steps li { border-top: 1px solid var(--border); padding: 12px 0 14px; }
+ol.steps li::before {
+  counter-increment: step; content: counter(step, decimal-leading-zero);
+  display: block; font-family: var(--mono); font-size: 11.5px; letter-spacing: .09em;
+  color: var(--accent); margin-bottom: 6px;
+}
+.warn { border-left: 2px solid var(--danger); padding: 2px 0 2px 18px; margin: 0 0 24px; }
+#safety ul { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); column-gap: clamp(24px, 3vw, 48px); max-width: none; }
+#safety li { border-top: 1px solid var(--border); padding: 12px 0 14px; }
+ul.links { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); column-gap: clamp(24px, 3vw, 48px); max-width: none; }
+ul.links li { border-top: 1px solid var(--border); padding: 11px 0; color: var(--muted); font-size: 14.5px; }
+ul.links a { text-decoration: none; font-weight: 600; font-size: 15px; margin-right: 6px; }
+ul.links a:hover { text-decoration: underline; }
+
+.table-scroll { overflow-x: auto; margin: 0 0 18px; }
+#keys .table-scroll { max-width: min(100%, 760px); }
+table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
+th, td { text-align: left; padding: 8px 16px 8px 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+th {
+  color: var(--muted); font-family: var(--mono); font-weight: 500; font-size: 11.5px;
+  text-transform: uppercase; letter-spacing: .09em;
+}
+td:first-child code { white-space: nowrap; }
+
+.duo { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); column-gap: clamp(24px, 3vw, 48px); align-items: start; }
+.opt { min-width: 0; }
+.opt h3 { margin: 18px 0 8px; }
+
+figure { margin: 0 0 18px; }
+.capture-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: clamp(16px, 2vw, 28px); margin-bottom: 4px; }
+.capture-grid figure { margin: 0; }
 figure img {
-  display: block; width: 100%; height: auto; border-radius: var(--radius);
+  display: block; width: 100%; max-width: 1158px; height: auto; border-radius: var(--radius);
   border: 1px solid var(--border); background: #0A0E11;
 }
-figcaption { color: var(--muted); font-size: 14px; padding-top: 8px; }
-ol.steps { counter-reset: step; list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
-ol.steps li {
-  counter-increment: step; position: relative; padding: 10px 14px 10px 52px;
-  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+figcaption { color: var(--muted); font-size: 14px; padding-top: 10px; }
+
+.faq { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); column-gap: clamp(24px, 3vw, 48px); align-items: start; }
+details { border-top: 1px solid var(--border); margin: 0; }
+summary {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 14px;
+  cursor: pointer; list-style: none; padding: 14px 0; font-weight: 600;
 }
-ol.steps li::before {
-  content: counter(step); position: absolute; left: 14px; top: 10px;
-  width: 26px; height: 26px; border-radius: 50%;
-  background: var(--accent); color: var(--accent-ink);
-  display: grid; place-items: center; font-weight: 700; font-size: 13px;
-}
-details { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); margin: 0 0 10px; }
-summary { cursor: pointer; padding: 12px 16px; font-weight: 600; }
+summary::-webkit-details-marker { display: none; }
+summary::after { content: "+"; font-family: var(--mono); font-size: 15px; color: var(--accent); flex: none; }
+details[open] summary::after { content: "\2212"; }
 summary:hover { color: var(--accent); }
-details > div { padding: 0 16px 14px; color: var(--muted); }
-.warn {
-  border-left: 3px solid var(--danger); background: var(--panel);
-  padding: 12px 16px; border-radius: 0 var(--radius) var(--radius) 0; margin: 0 0 14px;
-}
-.log-entry { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); padding: 14px 18px; margin: 0 0 14px; }
-.log-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; margin-bottom: 6px; }
-.log-head h3 { margin: 0; }
-.log-head time { color: var(--muted); font-size: 13px; }
-.log-tag { font-family: var(--mono); font-size: 13px; color: var(--accent); }
-.log-body { margin: 6px 0 0; padding-left: 20px; color: var(--muted); font-size: 14.5px; overflow-wrap: anywhere; }
+details > div { padding: 0 0 14px; color: var(--muted); }
+details > div p { margin: 0; }
+
+.log-entry { border-top: 1px solid var(--border); padding: 14px 0 6px; margin: 0; }
+.log-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 4px; }
+.log-head h3 { margin: 0; font-size: 1rem; }
+.log-head time { color: var(--muted); font-family: var(--mono); font-size: 12.5px; margin-left: auto; }
+.log-tag { font-family: var(--mono); font-size: 13px; color: var(--accent); text-decoration: none; }
+.log-body { margin: 4px 0 0; padding-left: 18px; color: var(--muted); font-size: 14.5px; overflow-wrap: anywhere; max-width: 88ch; }
 .log-body li { margin: 3px 0; }
-.commit { display: flex; gap: 10px; font-family: var(--mono); font-size: 13.5px; padding: 3px 0; overflow-wrap: anywhere; }
+.commits { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); column-gap: clamp(24px, 3vw, 48px); max-width: none; }
+.commit { display: flex; gap: 10px; font-family: var(--mono); font-size: 13px; padding: 7px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 .commit .sha { color: var(--accent); text-decoration: none; flex: none; }
 .commit .subject { color: var(--muted); word-break: break-word; }
-footer.foot { border-top: 1px solid var(--border); padding: 26px 0 40px; color: var(--muted); font-size: 14px; }
-footer.foot .wrap { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
-.muted { color: var(--muted); }
-ul.links { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
-ul.links a { text-decoration: none; }
-ul.links a:hover { text-decoration: underline; }
+
+footer.foot { border-top: 1px solid var(--border); padding: 26px 0 44px; color: var(--muted); font-size: 14px; }
+footer.foot .bar { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
 </style>
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="top">
-  <div class="wrap">
+  <div class="bar">
     <a class="brand" href="#top"><img src="../src/pkport/assets/logo.png" alt="" width="24" height="24">pkport</a>
-    <nav class="toc" aria-label="Sections">
-      <a href="#see-it-run">See it run</a>
-      <a href="#how-it-works">How it works</a>
-      <a href="#features">Features</a>
-      <a href="#install">Install</a>
-      <a href="#cli">CLI</a>
-      <a href="#keys">Keys</a>
-      <a href="#scripting">Scripting</a>
-      <a href="#safety">Safety</a>
-      <a href="#faq">FAQ</a>
-      <a href="#changelog">Changelog</a>
-    </nav>
+    <details class="drawer">
+      <summary>Contents</summary>
+      <nav aria-label="Sections">
+        <a href="#see-it-run">See it run</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#features">Features</a>
+        <a href="#install">Install</a>
+        <a href="#cli">CLI reference</a>
+        <a href="#keys">TUI keybindings</a>
+        <a href="#scripting">Scripting</a>
+        <a href="#safety">Safety &amp; permissions</a>
+        <a href="#faq">FAQ</a>
+        <a href="#explore">Explore</a>
+        <a href="#changelog">Changelog</a>
+      </nav>
+    </details>
     <button id="theme-toggle" type="button" aria-label="Toggle light or dark theme">Theme</button>
   </div>
 </header>
 
-<main id="main">
-<div class="wrap" id="top">
-  <section class="hero" style="border-top:0">
-    <div>
-      <h1>pkport</h1>
-      <p class="tagline">Discover and kill dev server ports — from an interactive terminal picker, or directly from the CLI.</p>
-      <pre><code>uv tool install git+https://github.com/agniveshtm/pkport.git@{{TAG}}</code><button class="copy" type="button" data-copy>Copy</button></pre>
-      <div class="pill-row">
-        <a class="pill" href="{{RELEASE_URL}}"><strong>{{VERSION_LABEL}}</strong> latest release &middot; {{RELEASE_DATE}}</a>
-        <a class="pill" href="{{EXE_URL}}"><strong>{{EXE_NAME}}</strong> {{EXE_SIZE}}</a>
-        <a class="pill" href="{{WHEEL_URL}}"><strong>wheel</strong> {{WHEEL_SIZE}}</a>
-        <a class="pill" href="{{RELEASES_URL}}">All releases</a>
+<div class="shell" id="top">
+  <nav class="rail" aria-label="Sections">
+    <p>Contents</p>
+    <ol>
+      <li><a href="#see-it-run"><span class="n">01</span>See it run</a></li>
+      <li><a href="#how-it-works"><span class="n">02</span>How it works</a></li>
+      <li><a href="#features"><span class="n">03</span>Features</a></li>
+      <li><a href="#install"><span class="n">04</span>Install</a></li>
+      <li><a href="#cli"><span class="n">05</span>CLI reference</a></li>
+      <li><a href="#keys"><span class="n">06</span>TUI keybindings</a></li>
+      <li><a href="#scripting"><span class="n">07</span>Scripting</a></li>
+      <li><a href="#safety"><span class="n">08</span>Safety &amp; permissions</a></li>
+      <li><a href="#faq"><span class="n">09</span>FAQ</a></li>
+      <li><a href="#explore"><span class="n">10</span>Explore</a></li>
+      <li><a href="#changelog"><span class="n">11</span>Changelog</a></li>
+    </ol>
+  </nav>
+
+<main id="main" class="col">
+  <section class="hero">
+    <div class="hero-main">
+      <div class="hero-copy">
+        <h1>pkport</h1>
+        <p class="tagline">Discover and kill dev server ports — from an interactive terminal picker, or directly from the CLI.</p>
+        <pre><code data-prompt="$ ">uv tool install git+https://github.com/agniveshtm/pkport.git@{{TAG}}</code><button class="copy" type="button" data-copy>Copy</button></pre>
+      </div>
+      <div class="hero-logo">
+        <img src="../src/pkport/assets/logo.png" alt="pkport logo: cyan-blue lettering on a black background, the o drawn as an RJ45 jack" width="260" height="260">
       </div>
     </div>
-    <div class="logo">
-      <img src="../src/pkport/assets/logo.png" alt="pkport logo: cyan-blue lettering on a black background, the o drawn as an RJ45 jack" width="260" height="260">
-    </div>
+    <dl class="facts">
+      <div><dt>Latest release</dt><dd><a href="{{RELEASE_URL}}">{{VERSION_LABEL}}</a> <span class="muted">{{RELEASE_DATE}}</span></dd></div>
+      <div><dt>Windows executable</dt><dd><a href="{{EXE_URL}}">{{EXE_NAME}}</a> <span class="muted">{{EXE_SIZE}}</span></dd></div>
+      <div><dt>Wheel</dt><dd><a href="{{WHEEL_URL}}">{{WHEEL_SIZE}}</a></dd></div>
+      <div><dt>Source tarball</dt><dd><a href="{{SDIST_URL}}">{{SDIST_SIZE}}</a></dd></div>
+      <div><dt>All releases</dt><dd><a href="{{RELEASES_URL}}">{{RELEASE_COUNT}} versions</a></dd></div>
+    </dl>
   </section>
 
   <section id="see-it-run">
     <h2>See it run</h2>
-    <p class="lede">Captured from a real terminal: pkport listing the three listeners of a project, the picker scoped to that project, and the filter narrowing the list as a query is typed.</p>
+    <p class="lede">Captured from a real terminal: the picker scoped to one project, the same listeners as a plain table, and the filter narrowing the list as a query is typed.</p>
     <figure>
-      <img src="screenshots/listing.png" alt="pkport -l --filter-cwd output: a table with PORT, PID, PROCESS, USER and CPU columns listing python.exe listeners on ports 3000, 5173 and 8080, marked [project]" loading="lazy">
-      <figcaption><code>pkport -l --filter-cwd</code> — the plain table, scoped to the current project.</figcaption>
-    </figure>
-    <figure>
-      <img src="screenshots/picker.png" alt="pkport's interactive picker: a bordered filter box at the top, a header row, and the three project rows with a pointer on the first row" loading="lazy">
+      <img src="screenshots/picker.png" alt="pkport's interactive picker: a bordered filter box at the top, a header row, and the three project rows with a pointer on the first row" width="1158" height="440" loading="lazy">
       <figcaption>The interactive picker, with <code>f</code> narrowing it to this project.</figcaption>
     </figure>
-    <figure>
-      <img src="screenshots/picker-filter.png" alt="pkport's picker while typing a filter: the filter box shows a query of 51 and only the port 5173 row remains" loading="lazy">
-      <figcaption>Press <code>/</code> and type — the list narrows as you go.</figcaption>
-    </figure>
+    <div class="capture-grid">
+      <figure>
+        <img src="screenshots/listing.png" alt="pkport -l --filter-cwd output: a table with PORT, PID, PROCESS, USER and CPU columns listing python.exe listeners on ports 3000, 5173 and 8080, marked [project]" width="1038" height="398" loading="lazy">
+        <figcaption><code>pkport -l --filter-cwd</code>, the plain table scoped to the current project.</figcaption>
+      </figure>
+      <figure>
+        <img src="screenshots/picker-filter.png" alt="pkport's picker while typing a filter: the filter box shows a query of 51 and only the port 5173 row remains" width="1158" height="440" loading="lazy">
+        <figcaption>Press <code>/</code> and type: the list narrows as you go.</figcaption>
+      </figure>
+    </div>
   </section>
 
   <section id="how-it-works">
@@ -286,37 +406,46 @@ ul.links a:hover { text-decoration: underline; }
     <h2>Install</h2>
     <p class="lede">Needs Python {{PYTHON_REQUIRES}} and Git for the <code>git+https://</code> commands, plus one of <code>uv</code>, <code>pipx</code> or <code>pip</code>. The <code>.exe</code> needs neither Python nor Git.</p>
 
-    <h3>uv tool (recommended)</h3>
-    <pre><code>uv tool install git+https://github.com/agniveshtm/pkport.git
+    <h3>uv tool <span class="tag">recommended</span></h3>
+    <pre><code data-prompt="$ ">uv tool install git+https://github.com/agniveshtm/pkport.git
 pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
     <p class="muted">For reproducible installs, pin to the release tag: <code>git+https://github.com/agniveshtm/pkport.git@{{TAG}}</code></p>
 
-    <h3>pipx</h3>
-    <pre><code>pipx install git+https://github.com/agniveshtm/pkport.git
+    <div class="duo">
+      <div class="opt">
+        <h3>pipx</h3>
+        <pre><code data-prompt="$ ">pipx install git+https://github.com/agniveshtm/pkport.git
 pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
-
-    <h3>pip</h3>
-    <pre><code>pip install git+https://github.com/agniveshtm/pkport.git
+      </div>
+      <div class="opt">
+        <h3>pip</h3>
+        <pre><code data-prompt="$ ">pip install git+https://github.com/agniveshtm/pkport.git
 pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
-
-    <h3>Wheel</h3>
-    <p class="muted">Download <a href="{{WHEEL_URL}}">{{WHEEL_NAME}}</a> ({{WHEEL_SIZE}}) from the <a href="{{RELEASE_URL}}">{{VERSION_LABEL}} release</a>, then:</p>
-    <pre><code>uv tool install ./{{WHEEL_NAME}}</code><button class="copy" type="button" data-copy>Copy</button></pre>
-
-    <h3>Windows executable</h3>
-    <p class="muted">Download <a href="{{EXE_URL}}">{{EXE_NAME}}</a> ({{EXE_SIZE}}) and run it directly — no Python installation required.</p>
-
-    <h3>Source distribution</h3>
-    <p class="muted"><a href="{{SDIST_URL}}">{{SDIST_NAME}}</a> ({{SDIST_SIZE}}) is attached to the same release.</p>
-
-    <h3>From source</h3>
-    <pre><code>git clone https://github.com/agniveshtm/pkport.git
+      </div>
+      <div class="opt">
+        <h3>Wheel</h3>
+        <p class="muted">Download <a href="{{WHEEL_URL}}">{{WHEEL_NAME}}</a> ({{WHEEL_SIZE}}) from the <a href="{{RELEASE_URL}}">{{VERSION_LABEL}} release</a>, then:</p>
+        <pre><code data-prompt="$ ">uv tool install ./{{WHEEL_NAME}}</code><button class="copy" type="button" data-copy>Copy</button></pre>
+      </div>
+      <div class="opt">
+        <h3>Windows executable</h3>
+        <p class="muted">Download <a href="{{EXE_URL}}">{{EXE_NAME}}</a> ({{EXE_SIZE}}) and run it directly — no Python installation required.</p>
+      </div>
+      <div class="opt">
+        <h3>Source tarball</h3>
+        <p class="muted"><a href="{{SDIST_URL}}">{{SDIST_NAME}}</a> ({{SDIST_SIZE}}) is attached to the same release.</p>
+      </div>
+      <div class="opt">
+        <h3>From source</h3>
+        <pre><code data-prompt="$ ">git clone https://github.com/agniveshtm/pkport.git
 cd pkport
 uv sync
 uv run pkport</code><button class="copy" type="button" data-copy>Copy</button></pre>
+      </div>
+    </div>
 
     <h3>Updating and uninstalling</h3>
-    <pre><code>uv tool list                         # check the installed version
+    <pre><code data-prompt="$ ">uv tool list                         # check the installed version
 uv tool upgrade pkport               # update to the latest release
 uv tool install --force git+https://github.com/agniveshtm/pkport.git@{{TAG}}   # pin a release
 uv tool uninstall pkport             # remove it</code><button class="copy" type="button" data-copy>Copy</button></pre>
@@ -386,7 +515,7 @@ uv tool uninstall pkport             # remove it</code><button class="copy" type
     <p class="lede">Everything the picker shows is available to a script: a JSON listing, deterministic ordering, and a wait loop that reports through its exit code.</p>
 
     <h3><code>--json</code></h3>
-    <pre><code>pkport -l --json | jq '.[] | select(.port == 3000)'
+    <pre><code data-prompt="$ ">pkport -l --json | jq '.[] | select(.port == 3000)'
 pkport -l --json --paths | jq -r '.[] | [.port, .names[0], .paths[0]] | @tsv'</code><button class="copy" type="button" data-copy>Copy</button></pre>
     <pre><code>[
   {
@@ -432,13 +561,13 @@ pkport -l --json --paths | jq -r '.[] | [.port, .names[0], .paths[0]] | @tsv'</c
     <p class="muted">Every key breaks ties by port ascending (then protocol), so a list sorted by CPU does not reshuffle itself between scans. An unreadable sample sorts last rather than as <code>0.0</code>, because a denied read is not an idle process.</p>
 
     <h3><code>--wait</code> and <code>--timeout</code></h3>
-    <pre><code>pkport --wait 8000 &amp;&amp; python manage.py runserver      # start once it clears
+    <pre><code data-prompt="$ ">pkport --wait 8000 &amp;&amp; python manage.py runserver      # start once it clears
 pkport --wait 8000 --timeout 30 || echo "still busy"  # give up loudly instead of hanging
 pkport --wait 8000 --kill 8000 -y &amp;&amp; python manage.py runserver</code><button class="copy" type="button" data-copy>Copy</button></pre>
     <p class="muted"><code>--wait PORT</code> blocks until nothing is listening on that port, then exits <code>0</code>. It is a poll loop, not a reservation — the port is never bound or held — so what it guarantees is that the port was observably clear at exit time. <code>--timeout N</code> is a ceiling, not a duration: the command returns the moment the port frees and only spends N seconds if it never does. Give <code>--kill</code> the same port to free the holder first; progress is drawn only on a terminal, so a pipe captures nothing.</p>
 
     <h3>UDP and <code>--protocol</code></h3>
-    <pre><code>pkport -l --protocol udp          # UDP only, same columns as TCP
+    <pre><code data-prompt="$ ">pkport -l --protocol udp          # UDP only, same columns as TCP
 pkport -l --protocol all          # both, with a PROTO column</code><button class="copy" type="button" data-copy>Copy</button></pre>
     <p class="muted">UDP has no listening state, so a socket with a peer address is treated as a client on an ephemeral port and left out. The default stays <code>tcp</code>. A port number is not an identity across protocols: with <code>--protocol all</code> a TCP and a UDP owner of one number render as two rows and <code>--json</code> gains a <code>protocol</code> field. <code>--kill</code> and <code>--wait</code> act on one port, so they need one protocol — <code>--protocol all</code> is a usage error there.</p>
   </section>
@@ -459,6 +588,7 @@ pkport -l --protocol all          # both, with a PROTO column</code><button clas
 
   <section id="faq">
     <h2>FAQ</h2>
+    <div class="faq">
     <details>
       <summary>Do I need Python installed?</summary>
       <div><p>Only for the package installs — pkport targets Python {{PYTHON_REQUIRES}} and depends on {{DEPENDENCIES}}. The Windows <code>{{EXE_NAME}}</code> is a standalone executable and needs no Python at all.</p></div>
@@ -483,6 +613,7 @@ pkport -l --protocol all          # both, with a PROTO column</code><button clas
       <summary>Where does pkport keep state?</summary>
       <div><p>Nowhere. There is no daemon, no history and no config unless you create one; the optional <code>config.toml</code> is the only file it reads.</p></div>
     </details>
+    </div>
   </section>
 
   <section id="explore">
@@ -509,11 +640,11 @@ pkport -l --protocol all          # both, with a PROTO column</code><button clas
 {{COMMITS}}
     </div>
   </section>
-</div>
 </main>
+</div>
 
 <footer class="foot">
-  <div class="wrap">
+  <div class="bar">
     <span>pkport {{VERSION_LABEL}} &middot; MIT License</span>
     <span>Built {{BUILD_DATE}} from the release and the repositories' own facts.</span>
   </div>
@@ -552,6 +683,33 @@ pkport -l --protocol all          # both, with a PROTO column</code><button clas
         }
       });
     })(buttons[i]);
+  }
+  var rail = document.querySelector(".rail");
+  if (rail) {
+    var links = {};
+    var railLinks = rail.querySelectorAll('a[href^="#"]');
+    for (var j = 0; j < railLinks.length; j++) {
+      links[railLinks[j].getAttribute("href").slice(1)] = railLinks[j];
+    }
+    var sections = [].slice.call(document.querySelectorAll("main section[id]"));
+    if (sections.length) {
+      var ticking = false;
+      var markCurrent = function () {
+        ticking = false;
+        var current = sections[0].id;
+        for (var k = 0; k < sections.length; k++) {
+          if (sections[k].getBoundingClientRect().top <= 140) { current = sections[k].id; }
+        }
+        for (var id in links) {
+          if (id === current) { links[id].setAttribute("aria-current", "true"); }
+          else { links[id].removeAttribute("aria-current"); }
+        }
+      };
+      window.addEventListener("scroll", function () {
+        if (!ticking) { ticking = true; window.requestAnimationFrame(markCurrent); }
+      }, { passive: true });
+      markCurrent();
+    }
   }
 })();
 </script>
