@@ -21,11 +21,11 @@ dev = [
     # locked here as well as pinned in [build-system] so the backend that builds the
     # published wheel is the one uv.lock records, and --no-build-isolation can find it
     "ruff>=0.17.8",
-    "uv_build==0.11.33",
+    "uv_build==0.14.0",
 ]
 
 [build-system]
-requires = ["uv_build==0.11.33"]
+requires = ["uv_build==0.14.0"]
 build-backend = "uv_build"
 
 [tool.ruff]
