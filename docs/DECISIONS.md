@@ -697,3 +697,39 @@ with `pythonVersion = "3.12"`.
 The lint job runs on `ubuntu-latest` alone: linting and type checking a pure-Python tree three
 times buys nothing, and the pytest matrix is unchanged. `release.yml` was left as it was —
 its test job repeats the pytest gate on the tagged commit and does not need the lint one.
+
+## 2026-12-27 — --force escalates to kill() once the terminate grace period has passed
+
+`kill_row()` sent `terminate()` and then reported a survivor as *"still running after
+terminate()"*; nothing in the source ever called `kill()`, so a dev server that ignores `SIGTERM`
+kept the port bound and the only way out was Task Manager or `kill -9` by hand. #41 adds the
+second step behind `--force`.
+
+**Opt-in, because `kill()` cannot be caught.** The process gets no cleanup: no flushed buffers,
+no temp-file removal, no child reaping. That is the difference between stopping a dev server and
+leaving a half-written file behind, so it is a deliberate second step rather than automatic.
+Without the flag the current outcome is pinned by tests: the survivor is counted in
+`KillResult.stalled`, reported as still running, and exits `2`.
+
+**Both guards run again, on the live process.** An extra 2 s is enough time for a PID to be
+recycled, and `is_protected_process()` fails closed on unreadable identity, so the system rule
+and `is_user_protected()` are both re-checked immediately before `kill()` — the same pair that
+runs before `terminate()`. A process the second check refuses is counted in `refused` /
+`user_refused`, stays in the "still running after escalation" tally rather than being dropped,
+and is never sent `kill()`. `--force` is not a way around the guard: a protected row is refused
+at the first check and never reaches an escalation attempt at all.
+
+**`escalated` on `KillResult`, and in the message.** Escalated kills are pids that really died,
+so they land in `killed`: `exit_code` stays `EXIT_OK` and `color` stays green without either rule
+learning about escalation. `escalated` counts the subset so the message can say how many died
+only after the second step — `Killed PID 123 (node) on port 8080; 1 process(es) killed after
+escalation` — and `kill_rows()` sums it into the batch message, so a marked batch escalates
+exactly like a single row. The picker, `-k` and `--wait --kill` all carry the flag through.
+
+**`--force` with nothing to kill is a usage error.** A flag that silently does nothing is worse
+than a refusal: `--timeout` without `--wait` already raises, so `--force` against `--list`,
+`--json` or a bare `--wait` does the same.
+
+**Not fixed here.** `kill_row()` still does not compare `create_time` between scan and kill, so
+an ordinary process that recycles the PID is terminated even with `--force`. Escalation widens
+the window on that known, separately-tracked gap rather than closing it.

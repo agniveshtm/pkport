@@ -14,7 +14,7 @@ src/pkport/
 
 | File | Responsibility |
 |---|---|
-| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan over `_listening_sockets()` (socket table, or `lsof` when it is refused); `scan_ports()` + `annotate_containers()` container annotation; `project_root()` / `in_project()` project filter; `_matches_query()` typed filter; `sort_rows()` ordering; `wait_for_port()` / `_port_is_listening()` polling; `row_payload()` JSON payload; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
+| `src/pkport/main.py` | Click command and options; `PortRow` model; `collect_listening_ports()` scan over `_listening_sockets()` (socket table, or `lsof` when it is refused); `scan_ports()` + `annotate_containers()` container annotation; `project_root()` / `in_project()` project filter; `_matches_query()` typed filter; `sort_rows()` ordering; `wait_for_port()` / `_port_is_listening()` polling; `row_payload()` JSON payload; `COLUMNS` spec + `format_header()` / `format_row()`; `select_row()` picker; `kill_row()` termination and the `--force` escalation; `is_system_process()` / `is_protected_process()` guard; `interactive_tui()`, `list_plain()`, `kill_port_flow()` entry flows |
 | `src/pkport/ui.py` | `LOGO` banner, `HINT` key help, `STYLE` questionary theme, `print_banner()`, `print_cancelled()` |
 | `tests/test_main.py` | Unit + CLI + headless-TUI tests; `psutil` is always mocked |
 | `pkport.spec` | PyInstaller one-file build (`upx=False`) |
@@ -80,7 +80,10 @@ flowchart TD
     confirm -->|accepted| kill
     kill --> revalidate["is_protected_process() per PID, catches a recycled system PID"]
     revalidate --> terminate["terminate() then wait_procs(timeout=2)"]
-    terminate --> msg["message: killed / refused / permission denied / already gone"]
+    terminate --> escalate{"--force and still alive?"}
+    escalate -->|"no"| msg
+    escalate -->|"yes"| recheck["re-check both guards, then kill() and wait_procs(timeout=2)"]
+    recheck --> msg["message: killed / killed after escalation / refused / permission denied / already gone"]
     msg --> loop["TUI only: clear, reprint banner, rescan, loop"]
     refuse --> loop
 ```
@@ -304,6 +307,11 @@ Two independent layers, because the scan and the kill are separated in time:
    protected process** cannot be killed. They **fail closed**: if the live name cannot be
    read, the process is treated as protected. Note the limit — the check only recognises
    protected names, so an unrelated ordinary process that reuses the PID is still terminated.
+3. **At escalation time** (`--force` only) — the survivors of the grace period are put through
+   both rules again immediately before `kill()`, for the same reason: an extra 2 s is time for a
+   PID to be recycled. A refusal there does not disappear into the count — the process stays
+   listed as still running after escalation beside the refusal, and it is never sent `kill()`.
+   Without `--force` no `kill()` is sent at all and a survivor stays a `stalled` count, exit `2`.
 
 System identity is a name list (`SYSTEM_PROCESS_NAMES`, Windows + Unix init/supervisors)
 plus a low-PID heuristic that applies **only on Windows** (`SYSTEM_PID_THRESHOLD = 5`),

@@ -42,6 +42,7 @@ Discover and kill dev server ports from an interactive terminal picker or direct
 - **Kill by port** — `pkport -k <PORT>` (CLI) or press `a` in the TUI to type a custom port and terminate it.
 - **Safe by default** — asks for confirmation before killing, with `-y` to bypass.
 - **Protected by you** — an optional config lists ports and process names pkport must never kill, and `-y` does not override it.
+- **Escalate on request** — `--force` sends `kill()` to a process that ignores termination, once the grace period has passed and protection has been re-checked; without the flag a survivor is only reported as stalled.
 - **Robust error handling** — gracefully handles `AccessDenied` (permission errors) and `NoSuchProcess` (already-gone processes).
 - **Non-TTY friendly** — falls back to plain listing when stdin/stdout aren't a terminal (perfect for CI/scripts).
 - **Cross-platform** — Linux, macOS, and Windows.
@@ -138,6 +139,7 @@ Non-interactive paths: `pkport -l` lists ports and exits; `pkport -k <PORT> [-y]
 | `pkport --paths`        | Include each process's executable path                   |
 | `pkport --kill PORT` / `-k PORT` | Kill the process listening on `PORT`          |
 | `pkport -y` / `--yes`   | Skip the confirmation prompt (used with `--kill`)        |
+| `pkport --force`        | Escalate survivors to `kill()` after the grace period (no cleanup runs) |
 | `pkport --version`      | Print the installed version                              |
 
 Example:
@@ -154,6 +156,24 @@ pkport -k 8080 -y     # kill whatever is on port 8080, no questions asked
 | `1` | Nothing to kill — not listening, no PID, or already gone |
 | `2` | Found but not killed — protected, permission denied, declined, or no terminal for confirmation |
 | `3` | `--wait` reached its timeout: the port was still listening |
+
+### Force-killing a stuck process
+
+A dev server that ignores or blocks `SIGTERM` survives the 2 s grace period, so pkport reports it
+as still running and exits `2`. Passing `--force` adds a second, deliberate step: the survivors
+are sent `kill()` (what `kill -9` does) and waited on again.
+
+```bash
+pkport -k 8080 -y --force
+```
+
+It is opt-in because `kill()` cannot be caught: the process gets no cleanup — no flushed
+buffers, no temp-file removal, no child reaping. Both guards, the system-process rule and your
+`config.toml` rules, are re-checked on the live process immediately before that `kill()`, since
+an extra 2 s is time for a PID to be recycled, and a refusal there is reported rather than
+swallowed. The result message says which processes died after escalation, so a cooperative
+process stays distinguishable from a stubborn one. On Windows `terminate()` is already a hard
+kill, so there is nothing to escalate there.
 
 ### JSON output
 

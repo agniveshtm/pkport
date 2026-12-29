@@ -399,6 +399,7 @@ footer.foot .bar { display: flex; flex-wrap: wrap; gap: 12px; justify-content: s
       <div class="card"><h3>Kill by port (<kbd>a</kbd> / <code>-k</code>)</h3><p>Type a custom port in the picker, or pass <code>-k PORT</code> on the command line.</p></div>
       <div class="card"><h3>Safe by default</h3><p>Asks for confirmation before killing, with <code>-y</code> to bypass.</p></div>
       <div class="card"><h3>Protected by you</h3><p>An optional config lists ports and process names pkport must never kill; <code>-y</code> does not override it.</p></div>
+      <div class="card"><h3>Escalate on request</h3><p>With <code>--force</code>, a process that ignores termination is killed with <code>kill()</code> after the grace period, once protection has been re-checked.</p></div>
     </div>
   </section>
 
@@ -468,6 +469,7 @@ uv tool uninstall pkport             # remove it</code><button class="copy" type
         <tr><td><code>--timeout N</code></td><td>Give up waiting after N seconds; exits 3</td></tr>
         <tr><td><code>--kill PORT</code>, <code>-k PORT</code></td><td>Kill the process listening on PORT</td></tr>
         <tr><td><code>-y</code>, <code>--yes</code></td><td>Skip the confirmation prompt (used with <code>--kill</code>)</td></tr>
+        <tr><td><code>--force</code></td><td>After the grace period, escalate survivors to <code>kill()</code>; no cleanup runs</td></tr>
         <tr><td><code>--version</code></td><td>Print the installed version</td></tr>
       </tbody>
     </table>
@@ -579,6 +581,7 @@ pkport -l --protocol all          # both, with a PROTO column</code><button clas
     </div>
     <ul>
       <li><strong>Confirmation before killing.</strong> Every kill asks first, unless <code>-y</code> is passed; a batch kill asks once.</li>
+      <li><strong>Escalation on request.</strong> With <code>--force</code>, a process that survives the grace period is killed with <code>kill()</code>; the system and config guards are re-checked immediately before that call, and without the flag a survivor is only reported as stalled.</li>
       <li><strong>System-process guard.</strong> A built-in list of OS process names, plus a low-PID rule on Windows, marks rows that must not be killed. The check is re-run against the live process at kill time, so a recycled PID cannot slip a system process through.</li>
       <li><strong>Protected by your config.</strong> An optional <code>config.toml</code> (<code>$XDG_CONFIG_HOME/pkport/config.toml</code>, else <code>~/.config/pkport/config.toml</code>) lists <code>protect_ports</code> and <code>protect_processes</code>; a matching row is refused everywhere and reports which rule matched.</li>
       <li><strong>Blocked reads show <code>?</code>.</strong> When the OS denies a process's owner, path or CPU sample, the affected column shows <code>?</code> rather than dropping the row; killing may then need elevated admin/root privileges.</li>

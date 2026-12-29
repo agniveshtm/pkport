@@ -387,3 +387,17 @@
   four long lines wrapped, one `ruff format` pass. A new `lint` job in `test.yml` runs the
   three commands on ubuntu before the matrix; `make lint` runs them locally. 255 tests still
   pass; ruff, ruff format --check and pyright all clean.
+
+## 2026-12-27
+
+- Implemented #41: `--force` escalates the survivors of the 2 s `terminate()` grace period to
+  `kill()`. `KillResult.escalated` counts the pids that died after the second step while they
+  stay in `killed`, so `EXIT_OK` and the green/yellow rule are unchanged; the messages say
+  "killed after escalation" in both the single-row and the batch wording, and the picker, `-k`
+  and `--wait --kill` all pass the flag through. Both guards are re-checked on the live process
+  immediately before `kill()`, a refused survivor stays in the "still running after escalation"
+  tally, and `--force` with `--list`, `--json` or a bare `--wait` is a usage error. Without the
+  flag nothing changed — the old stalled message is pinned by test. 255 -> 268 tests; verified
+  through the real CLI against a real listener (`-k 8123 -y --force` kills and exits 0,
+  `--list --force` exits 2, `--help` lists the flag). The ignore-SIGTERM path is test-only on
+  this machine: on Windows `terminate()` is already a hard kill, so escalation cannot trigger.

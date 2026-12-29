@@ -878,6 +878,7 @@ class KillResult:
     user_refused: int = 0  # processes refused by the user's config
     denied: int = 0
     stalled: int = 0  # terminated, but still alive after the grace period
+    escalated: int = 0  # ignored terminate(); killed with kill() after the grace period
 
     @property
     def exit_code(self) -> int:
@@ -893,7 +894,7 @@ class KillResult:
         return "green" if self.killed else "yellow"
 
 
-def kill_row(row: Row) -> KillResult:
+def kill_row(row: Row, *, force: bool = False) -> KillResult:
     terminated = []
     denied = 0
     refused = 0
@@ -922,11 +923,44 @@ def kill_row(row: Row) -> KillResult:
     else:
         killed = []
         alive = []
+    escalated = 0
+    escalated_attempted = False
+    if force and alive:
+        escalated_attempted = True
+        survivors = []
+        declined = []
+        for proc in alive:
+            try:
+                # the extra grace period is time enough for a pid to be recycled, so both
+                # guards are re-checked on the live process, exactly as before terminate()
+                if is_protected_process(proc):
+                    refused += 1
+                    declined.append(proc)
+                    continue
+                if is_user_protected(row, proc):
+                    user_refused += 1
+                    declined.append(proc)
+                    continue
+                proc.kill()
+                survivors.append(proc)
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                denied += 1
+        if survivors:
+            gone, alive = psutil.wait_procs(survivors, timeout=2)
+            escalated = len(gone)
+            killed.extend(proc.pid for proc in gone)
+            alive.extend(declined)
+        else:
+            alive = declined
     stalled = len(alive)
 
     names = _printable(", ".join(sorted(row.names)))
     if killed:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
+        if escalated:
+            suffix += f"; {escalated} process(es) killed after escalation"
         if alive:
             suffix += f"; {len(alive)} process(es) still running"
         if refused:
@@ -936,7 +970,13 @@ def kill_row(row: Row) -> KillResult:
         where = ports_label(row).lower()
         message = f"Killed PID {', '.join(map(str, killed))} ({names}) on {where}{suffix}"
     elif stalled:
-        message = f"{ports_label(row)}: {stalled} process(es) still running after terminate()"
+        suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
+        if refused:
+            suffix += f"; {refused} system-level process(es) not killed"
+        if user_refused:
+            suffix += f"; {user_refused} protected by your config, not killed"
+        after = "escalation" if escalated_attempted else "terminate()"
+        message = f"{ports_label(row)}: {stalled} process(es) still running after {after}{suffix}"
     elif refused or user_refused:
         suffix = f"; {denied} process(es) need elevated permissions" if denied else ""
         reasons = []
@@ -956,6 +996,7 @@ def kill_row(row: Row) -> KillResult:
         user_refused=user_refused,
         denied=denied,
         stalled=stalled,
+        escalated=escalated,
     )
 
 
@@ -1567,7 +1608,7 @@ def _blocked_rows(rows: Sequence[Row]) -> list[Row]:
     return blocked
 
 
-def kill_rows(rows: Sequence[Row]) -> KillResult:
+def kill_rows(rows: Sequence[Row], *, force: bool = False) -> KillResult:
     """Kill several rows in one pass and report them together."""
     port_text = ", ".join(map(str, sorted({port for row in rows for port in row_ports(row)})))
     blocked = _blocked_rows(rows)
@@ -1580,7 +1621,7 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
             ),
             refused=len(blocked),
         )
-    results = [kill_row(row) for row in rows]
+    results = [kill_row(row, force=force) for row in rows]
     if len(results) == 1:
         return results[0]
     killed = [pid for result in results for pid in result.killed]
@@ -1588,6 +1629,7 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
     user_refused = sum(result.user_refused for result in results)
     denied = sum(result.denied for result in results)
     stalled = sum(result.stalled for result in results)
+    escalated = sum(result.escalated for result in results)
 
     if killed:
         message = f"Killed {len(killed)} process(es) on ports {port_text}"
@@ -1600,6 +1642,8 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
         extras.append(f"{user_refused} protected by your config, not killed")
     if denied:
         extras.append(f"{denied} process(es) need elevated permissions")
+    if escalated:
+        extras.append(f"{escalated} process(es) killed after escalation")
     if stalled:
         extras.append(f"{stalled} process(es) still running")
     if extras:
@@ -1611,6 +1655,7 @@ def kill_rows(rows: Sequence[Row]) -> KillResult:
         user_refused=user_refused,
         denied=denied,
         stalled=stalled,
+        escalated=escalated,
     )
 
 
@@ -1673,6 +1718,7 @@ def interactive_tui(
     show_paths: bool = False,
     sort: str = "port",
     protocol: str = "tcp",
+    force: bool = False,
 ) -> None:
     print_banner(subtitle)
     cache = ProcCache()
@@ -1746,7 +1792,7 @@ def interactive_tui(
         if confirmed is None:
             print_cancelled()
             return
-        result = kill_rows(picked_rows) if confirmed else None
+        result = kill_rows(picked_rows, force=force) if confirmed else None
         # refresh the screen so the confirm/warning lines don't linger above the next list
         click.clear()
         print_banner(subtitle)
@@ -1803,10 +1849,16 @@ def run(
     show_paths: bool = False,
     sort: str = "port",
     protocol: str = "tcp",
+    force: bool = False,
 ) -> None:
     if sys.stdin.isatty() and sys.stdout.isatty():
         interactive_tui(
-            subtitle, project=project, show_paths=show_paths, sort=sort, protocol=protocol
+            subtitle,
+            project=project,
+            show_paths=show_paths,
+            sort=sort,
+            protocol=protocol,
+            force=force,
         )
     else:
         print_banner(subtitle)
@@ -1863,7 +1915,11 @@ def _clear_progress() -> None:
 
 
 def wait_for_port(
-    port: int, timeout: float | None = None, kill: bool = False, protocol: str = "tcp"
+    port: int,
+    timeout: float | None = None,
+    kill: bool = False,
+    protocol: str = "tcp",
+    force: bool = False,
 ) -> int:
     """Block until `port` stops listening, then report through the exit code.
 
@@ -1873,7 +1929,7 @@ def wait_for_port(
     if kill and _port_is_listening(port, protocol):
         row = resolve_port(scan_ports(), port, protocol)
         if row is not None:
-            result = kill_row(row)
+            result = kill_row(row, force=force)
             click.echo(click.style(result.message, fg=result.color))
             if result.exit_code == EXIT_BLOCKED:
                 # protected or permission-denied: waiting cannot free it, so say so now
@@ -1902,7 +1958,7 @@ def wait_for_port(
     return EXIT_OK
 
 
-def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
+def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp", force: bool = False) -> int:
     """Kill `port`; return the process exit code for the outcome."""
     print_banner(f"Kill process on port {port}")
     row = resolve_port(scan_ports(protocol=protocol), port, protocol)
@@ -1928,7 +1984,7 @@ def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
         if confirm_kill([row]) is not True:
             print_cancelled()
             return EXIT_BLOCKED
-    result = kill_row(row)
+    result = kill_row(row, force=force)
     click.echo(click.style(result.message, fg=result.color))
     return result.exit_code
 
@@ -1992,6 +2048,12 @@ def kill_port_flow(port: int, assume_yes: bool, protocol: str = "tcp") -> int:
     help="Kill the TCP process listening on PORT.",
 )
 @click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt.")
+@click.option(
+    "--force",
+    "force",
+    is_flag=True,
+    help="After the grace period, escalate survivors to kill(). No cleanup runs.",
+)
 @click.pass_context
 def main(
     ctx,
@@ -2005,11 +2067,16 @@ def main(
     wait_port,
     wait_timeout,
     protocol,
+    force,
 ):
     """Discover and kill dev server ports"""
     project = project_root() if filter_cwd else None
     if wait_timeout is not None and wait_port is None:
         raise click.UsageError("--timeout only applies to --wait")
+    if force and (list_ or as_json or (wait_port is not None and kill is None)):
+        raise click.UsageError(
+            "--force only applies to killing: -k, --wait --kill, or the interactive picker"
+        )
     if protocol == "all" and (kill is not None or wait_port is not None):
         # a port number is not an identity across protocols: tcp/8080 and udp/8080 can be
         # two different processes, and guessing which one to act on is not ours to do
@@ -2020,10 +2087,10 @@ def main(
         # the issue's "kill then wait". --kill already takes a PORT here, so the combination is
         # `--wait P --kill P` rather than a boolean modifier; any other pair kills then waits.
         if kill is not None:
-            code = kill_port_flow(kill, yes, protocol=protocol)
+            code = kill_port_flow(kill, yes, protocol=protocol, force=force)
             if kill == wait_port and code != EXIT_OK:
                 ctx.exit(code)  # could not free it, so waiting would only time out
-        ctx.exit(wait_for_port(wait_port, wait_timeout, protocol=protocol))
+        ctx.exit(wait_for_port(wait_port, wait_timeout, protocol=protocol, force=force))
     if as_json and kill is not None:
         raise click.UsageError("--json describes the listing; -k reports through its exit code")
     if list_ or as_json:
@@ -2034,13 +2101,14 @@ def main(
         )
         ctx.exit()
     if kill is not None:
-        ctx.exit(kill_port_flow(kill, yes, protocol=protocol))
+        ctx.exit(kill_port_flow(kill, yes, protocol=protocol, force=force))
     run(
         "Discover and kill dev server ports",
         project=project,
         show_paths=paths,
         sort=sort_key,
         protocol=protocol,
+        force=force,
     )
 
 
