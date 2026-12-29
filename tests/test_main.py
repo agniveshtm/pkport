@@ -151,6 +151,7 @@ class _FakeProcess:
         terminate_raises=None,
         user=None,
         cpu: float | Exception = 0.0,
+        kill_raises=None,
     ):
         self.pid = pid
         self._name = name
@@ -158,6 +159,8 @@ class _FakeProcess:
         self._terminate_raises = terminate_raises
         self._user = user
         self._cpu = cpu
+        self._kill_raises = kill_raises
+        self.kill_calls = 0
 
     def name(self):
         if self._name is None:
@@ -189,6 +192,11 @@ class _FakeProcess:
         if self._terminate_raises is not None:
             raise self._terminate_raises
 
+    def kill(self):
+        self.kill_calls += 1
+        if self._kill_raises is not None:
+            raise self._kill_raises
+
 
 class _TrackingProcess(_FakeProcess):
     """Records terminate() calls; used to assert the protection check fires first."""
@@ -200,6 +208,17 @@ class _TrackingProcess(_FakeProcess):
     def terminate(self):
         self.terminated += 1
         super().terminate()
+
+
+class _RecycledProcess(_FakeProcess):
+    """Answers successive name() reads from a list: the PID was recycled between checks."""
+
+    def __init__(self, pid, names):
+        super().__init__(pid)
+        self._names = list(names)
+
+    def name(self):
+        return self._names.pop(0) if len(self._names) > 1 else self._names[0]
 
 
 def _check(condition, message):
@@ -234,6 +253,20 @@ def _stub_kill_row_process(monkeypatch, *, survives: bool = False) -> _FakeProce
     gone, alive = ([], [proc]) if survives else ([proc], [])
     monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
     monkeypatch.setattr("pkport.main.psutil.wait_procs", lambda procs, timeout=2: (gone, alive))
+    return proc
+
+
+def _stub_survivor_process(monkeypatch, proc: _FakeProcess | None = None) -> _FakeProcess:
+    """Fake PID 123 that ignores terminate(): wait_procs only sees it gone after kill()."""
+    proc = proc if proc is not None else _FakeProcess(123)
+
+    def wait_procs(procs, timeout=2):
+        gone = [p for p in procs if getattr(p, "kill_calls", 0)]
+        alive = [p for p in procs if not getattr(p, "kill_calls", 0)]
+        return gone, alive
+
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", wait_procs)
     return proc
 
 
@@ -1059,7 +1092,7 @@ def test_kill_row_fails_closed_on_unknown_identity(monkeypatch):
 def test_kill_row_reports_a_process_that_survives_terminate(monkeypatch):
     # wait_procs timing out means the process is still alive -- not "already gone"
     row = PortRow(port=8080, pids={123}, names={"node"})
-    _stub_kill_row_process(monkeypatch, survives=True)
+    proc = _stub_kill_row_process(monkeypatch, survives=True)
 
     result = kill_row(row)
 
@@ -1071,6 +1104,125 @@ def test_kill_row_reports_a_process_that_survives_terminate(monkeypatch):
     )
     _check(result.stalled == 1, f"expected stalled 1, got: {result.stalled!r}")
     _check(result.killed == [], f"expected nothing killed, got: {result.killed!r}")
+    _check(result.escalated == 0, f"expected nothing escalated, got: {result.escalated!r}")
+    _check(proc.kill_calls == 0, f"expected no kill() without --force, got {proc.kill_calls}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_row_force_escalates_a_process_that_ignores_terminate(monkeypatch):
+    row = PortRow(port=8080, pids={123}, names={"node"})
+    tracking = _TrackingProcess(123)
+    proc = _stub_survivor_process(monkeypatch, tracking)
+
+    result = kill_row(row, force=True)
+
+    _check(tracking.terminated == 1, f"expected terminate() first, got {tracking.terminated} calls")
+    _check(proc.kill_calls == 1, f"expected one kill() call, got {proc.kill_calls}")
+    _check("Killed" in result.message, f"expected a kill message, got: {result.message!r}")
+    _check(
+        "killed after escalation" in result.message,
+        f"expected the escalation named, got: {result.message!r}",
+    )
+    _check("still running" not in result.message, f"nothing survived: {result.message!r}")
+    _check(result.killed == [123], f"expected pid 123 killed, got: {result.killed!r}")
+    _check(result.escalated == 1, f"expected escalated 1, got: {result.escalated!r}")
+    _check(result.stalled == 0, f"expected stalled 0, got: {result.stalled!r}")
+    _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
+    _check(result.color == "green", f"expected green for an escalated kill, got: {result.color!r}")
+
+
+def test_kill_row_force_still_refuses_a_system_level_row(monkeypatch):
+    # --force is not a way around the guard: a protected row is refused before terminate()
+    row = PortRow(port=8080, pids={123}, names={"node"})
+    proc = _TrackingProcess(123, name="svchost.exe")
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+
+    result = kill_row(row, force=True)
+
+    _check(proc.terminated == 0, f"expected no terminate call, got {proc.terminated} calls")
+    _check(proc.kill_calls == 0, f"expected no kill call, got {proc.kill_calls}")
+    _check("refused" in result.message, f"expected a refusal, got: {result.message!r}")
+    _check(result.killed == [], f"expected nothing killed, got: {result.killed!r}")
+    _check(result.refused == 1, f"expected refused 1, got: {result.refused!r}")
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_row_escalation_rechecks_the_system_guard_before_kill(monkeypatch):
+    # the PID was recycled between terminate() and kill(): the second attempt must refuse
+    row = PortRow(port=8080, pids={123}, names={"node"})
+    proc = _stub_survivor_process(monkeypatch, _RecycledProcess(123, ["node", "svchost.exe"]))
+
+    result = kill_row(row, force=True)
+
+    _check(proc.kill_calls == 0, f"expected no kill call, got {proc.kill_calls}")
+    _check(result.refused == 1, f"expected refused 1, got: {result.refused!r}")
+    _check(result.escalated == 0, f"expected nothing escalated, got: {result.escalated!r}")
+    _check(result.killed == [], f"expected nothing killed, got: {result.killed!r}")
+    _check(
+        "still running after escalation" in result.message and "system-level" in result.message,
+        f"expected the refusal beside the survival, got: {result.message!r}",
+    )
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_row_escalation_rechecks_the_config_guard_before_kill(monkeypatch, tmp_path):
+    _write_config(tmp_path, 'protect_processes = ["postgres"]\n')
+
+    # "node" at the first guard (so terminate() runs), "postgres" at the second
+    row = PortRow(port=8080, pids={123}, names={"node"})
+    proc = _stub_survivor_process(
+        monkeypatch, _RecycledProcess(123, ["node", "node", "postgres", "postgres"])
+    )
+
+    result = kill_row(row, force=True)
+
+    _check(proc.kill_calls == 0, f"expected no kill call, got {proc.kill_calls}")
+    _check(result.user_refused == 1, f"expected a config refusal: {result!r}")
+    _check(result.refused == 0, "a config refusal must not be counted as system-level")
+    _check(
+        "protected by your config" in result.message and "Killed" not in result.message,
+        f"expected the config wording only: {result.message!r}",
+    )
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_row_force_reports_a_process_that_survives_the_escalation(monkeypatch):
+    # kill() was sent but the process is still there (uninterruptible, or denied)
+    row = PortRow(port=8080, pids={123}, names={"node"})
+
+    def wait_procs(procs, timeout=2):
+        return [], list(procs)
+
+    proc = _FakeProcess(123)
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: proc)
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", wait_procs)
+
+    result = kill_row(row, force=True)
+
+    _check(proc.kill_calls == 1, f"expected the escalation attempted, got {proc.kill_calls}")
+    _check(result.escalated == 0, f"expected nothing escalated, got: {result.escalated!r}")
+    _check(result.stalled == 1, f"expected stalled 1, got: {result.stalled!r}")
+    _check(
+        "still running after escalation" in result.message,
+        f"expected the escalation named in the stall, got: {result.message!r}",
+    )
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+
+
+def test_kill_row_force_reports_a_denied_escalation(monkeypatch):
+    row = PortRow(port=8080, pids={123}, names={"node"})
+    proc = _stub_survivor_process(
+        monkeypatch, _FakeProcess(123, kill_raises=psutil.AccessDenied(123))
+    )
+
+    result = kill_row(row, force=True)
+
+    _check(proc.kill_calls == 1, f"expected kill() attempted, got {proc.kill_calls}")
+    _check(result.denied == 1, f"expected denied 1, got: {result.denied!r}")
+    _check(
+        "permission denied" in result.message,
+        f"expected the permission wording, got: {result.message!r}",
+    )
     _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
 
 
@@ -1172,7 +1324,7 @@ def test_cli_kill_success_exits_zero(monkeypatch):
     monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
     monkeypatch.setattr(
         "pkport.main.kill_row",
-        lambda row: KillResult(message="Killed PID 123 (node) on port 8080", killed=[123]),
+        lambda row, **_: KillResult(message="Killed PID 123 (node) on port 8080", killed=[123]),
     )
 
     result = CliRunner().invoke(main, ["--kill", "8080", "-y"])
@@ -1187,7 +1339,7 @@ def test_cli_kill_blocked_still_exits_nonzero(monkeypatch):
     monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
     monkeypatch.setattr(
         "pkport.main.kill_row",
-        lambda row: KillResult(
+        lambda row, **_: KillResult(
             message="Port 8080: permission denied, 1 process(es) not killed", denied=1
         ),
     )
@@ -1210,6 +1362,56 @@ def test_cli_kill_without_tty_and_without_yes_exits_nonzero(monkeypatch):
         "confirmation needs a terminal" in result.output,
         f"expected the terminal warning, got: {result.output!r}",
     )
+
+
+def test_cli_kill_reports_a_stubborn_process_as_stalled_without_force(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    proc = _stub_survivor_process(monkeypatch)
+
+    result = CliRunner().invoke(main, ["--kill", "8080", "-y"])
+
+    _check(result.exit_code == EXIT_BLOCKED, f"expected EXIT_BLOCKED, got: {result.exit_code}")
+    _check("still running" in result.output, f"expected the stall, got: {result.output!r}")
+    _check(proc.kill_calls == 0, f"expected no kill() without --force, got {proc.kill_calls}")
+
+
+def test_cli_kill_with_force_escalates_a_stubborn_process(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    proc = _stub_survivor_process(monkeypatch)
+
+    result = CliRunner().invoke(main, ["--kill", "8080", "-y", "--force"])
+
+    _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
+    _check(
+        "killed after escalation" in result.output,
+        f"expected the escalation named, got: {result.output!r}",
+    )
+    _check(proc.kill_calls == 1, f"expected one kill() call, got {proc.kill_calls}")
+
+
+def test_cli_force_without_a_kill_target_is_a_usage_error(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={"node"})]
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+
+    for args in (["--list", "--force"], ["--json", "--force"], ["--wait", "8080", "--force"]):
+        result = CliRunner().invoke(main, args)
+        _check(result.exit_code == 2, f"expected a usage error for {args}, got {result.exit_code}")
+        _check(
+            "only applies to killing" in result.output,
+            f"expected the usage wording for {args}, got: {result.output!r}",
+        )
+
+
+def test_cli_forwards_force_to_the_picker(monkeypatch):
+    seen = {}
+    monkeypatch.setattr("pkport.main.run", lambda *args, **kwargs: seen.update(kwargs))
+
+    result = CliRunner().invoke(main, ["--force"])
+
+    _check(result.exit_code == 0, f"expected a clean exit, got: {result.exit_code}")
+    _check(seen.get("force") is True, f"expected force forwarded to run(), got: {seen!r}")
 
 
 def test_collect_reuses_process_objects_across_scans(monkeypatch):
@@ -2024,6 +2226,58 @@ def test_kill_rows_passes_a_single_row_result_through(monkeypatch):
         "Killed PID 111" in result.message,
         f"expected the single-row wording, got: {result.message!r}",
     )
+
+
+def test_kill_rows_force_escalates_every_stubborn_row(monkeypatch):
+    rows = [
+        PortRow(port=3000, pids={111}, names={"node"}),
+        PortRow(port=8080, pids={222}, names={"python"}),
+    ]
+    procs = {111: _FakeProcess(111), 222: _FakeProcess(222)}
+
+    def wait_procs(ps, timeout=2):
+        gone = [p for p in ps if p.kill_calls]
+        return gone, [p for p in ps if not p.kill_calls]
+
+    monkeypatch.setattr("pkport.main.psutil.Process", lambda pid: procs[pid])
+    monkeypatch.setattr("pkport.main.psutil.wait_procs", wait_procs)
+
+    result = kill_rows(rows, force=True)
+
+    _check(result.killed == [111, 222], f"expected both pids killed, got: {result.killed!r}")
+    _check(result.escalated == 2, f"expected escalated 2, got: {result.escalated!r}")
+    _check(
+        "Killed 2 process(es) on ports 3000, 8080" in result.message
+        and "2 process(es) killed after escalation" in result.message,
+        f"expected the batch escalation wording, got: {result.message!r}",
+    )
+    _check(result.exit_code == EXIT_OK, f"expected EXIT_OK, got: {result.exit_code}")
+    _check(result.color == "green", f"expected green, got: {result.color!r}")
+
+
+def test_picker_passes_force_through_to_the_batch_kill(monkeypatch):
+    rows = [PortRow(port=8080, pids={123}, names={"node"})]
+    picks = {"n": 0}
+    seen = {}
+
+    def fake_select(*args, **kwargs):
+        picks["n"] += 1
+        return rows if picks["n"] == 1 else None
+
+    def fake_kill_rows(picked, **kwargs):
+        seen.update(kwargs)
+        return KillResult(message="Killed PID 123 (node) on port 8080", killed=[123])
+
+    monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
+    monkeypatch.setattr("pkport.main.select_row", fake_select)
+    monkeypatch.setattr("pkport.main.confirm_kill", lambda picked: True)
+    monkeypatch.setattr("pkport.main.kill_rows", fake_kill_rows)
+    monkeypatch.setattr("pkport.main.click.clear", lambda: None)
+    monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: None)
+
+    interactive_tui("test", force=True)
+
+    _check(seen.get("force") is True, f"expected force forwarded to kill_rows(), got: {seen!r}")
 
 
 def test_group_toggle_collapses_duplicate_listeners(monkeypatch):
@@ -2941,7 +3195,7 @@ def test_wait_kills_the_holder_before_waiting(monkeypatch):
     port = sock.getsockname()[1]
     killed = []
 
-    def fake_kill_row(row):
+    def fake_kill_row(row, **_):
         killed.append(row.port)
         sock.close()
         return KillResult(message="Killed PID 111 (node)", killed=[111])
@@ -2958,6 +3212,28 @@ def test_wait_kills_the_holder_before_waiting(monkeypatch):
     _check(killed == [port], f"expected the holder killed first, got: {killed!r}")
 
 
+def test_wait_passes_force_to_the_kill_it_runs(monkeypatch):
+    sock = _listener()
+    port = sock.getsockname()[1]
+    seen = {}
+
+    def fake_kill_row(row, **kwargs):
+        seen.update(kwargs)
+        sock.close()
+        return KillResult(message="Killed PID 111 (node)", killed=[111])
+
+    monkeypatch.setattr(
+        "pkport.main.scan_ports",
+        lambda **_: [PortRow(port=port, pids={111}, names={"node"})],
+    )
+    monkeypatch.setattr("pkport.main.kill_row", fake_kill_row)
+
+    code = wait_for_port(port, timeout=5, kill=True, force=True)
+
+    _check(code == EXIT_OK, f"expected EXIT_OK, got: {code}")
+    _check(seen.get("force") is True, f"expected force forwarded to kill_row(), got: {seen!r}")
+
+
 def test_wait_gives_up_when_the_holder_cannot_be_killed(monkeypatch):
     sock = _listener()
     port = sock.getsockname()[1]
@@ -2967,7 +3243,7 @@ def test_wait_gives_up_when_the_holder_cannot_be_killed(monkeypatch):
             lambda **_: [PortRow(port=port, pids={111}, names={"node"})],
         )
         monkeypatch.setattr(
-            "pkport.main.kill_row", lambda row: KillResult(message="refused", refused=1)
+            "pkport.main.kill_row", lambda row, **_: KillResult(message="refused", refused=1)
         )
 
         started = time.monotonic()
@@ -3588,7 +3864,7 @@ def test_cli_kill_refuses_a_config_protected_port_even_with_yes(monkeypatch, tmp
     rows = [PortRow(port=5432, pids={123}, names={"postgres"})]
     monkeypatch.setattr("pkport.main.collect_listening_ports", lambda **_: rows)
     killed = []
-    monkeypatch.setattr("pkport.main.kill_row", lambda row: killed.append(row))
+    monkeypatch.setattr("pkport.main.kill_row", lambda row, **_: killed.append(row))
 
     result = CliRunner().invoke(main, ["--kill", "5432", "-y"])
 
@@ -3624,7 +3900,7 @@ def test_tui_refuses_a_config_protected_row(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(
         "pkport.main.kill_rows",
-        lambda picked: pytest.fail("a protected row must not be killed"),
+        lambda picked, **_: pytest.fail("a protected row must not be killed"),
     )
     monkeypatch.setattr("pkport.main.click.clear", lambda: None)
     monkeypatch.setattr("pkport.main.click.echo", lambda msg="", **kwargs: echoed.append(msg))

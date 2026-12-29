@@ -178,6 +178,7 @@ def test_the_page_names_every_flag_and_exit_code(built):
         "--protocol",
         "--filter-cwd",
         "--paths",
+        "--force",
         "--version",
     ):
         assert flag in page, flag

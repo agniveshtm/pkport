@@ -9,6 +9,18 @@ and `pkport.exe`.
 
 ### Added
 
+- `--force` escalates a kill when a process ignores termination: after the 2 s grace period the
+  survivors are sent `kill()` (what `kill -9` does) and waited on again, and the message says
+  which processes died after escalation so a cooperative process stays distinguishable from a
+  stubborn one. Both guards, the system-process rule and the `config.toml` rules, are re-checked
+  on the live process immediately before that `kill()`, because an extra 2 s is time for a PID to
+  be recycled, and a refusal there is reported beside "still running after escalation" instead of
+  being swallowed. Without the flag nothing changes: a survivor is still only counted as
+  `stalled`, reported as still running, and exits `2`. `KillResult.escalated` carries the count so
+  the exit code and the green/yellow rule stay honest, in single kills, batch kills and
+  `--wait --kill` alike; `--force` with `--list`, `--json` or a bare `--wait` is a usage error.
+  On Windows `terminate()` is already a hard kill, so there is nothing to escalate there. Added
+  for #41.
 - `ruff` (lint and format check) and `pyright` now gate CI before the test suite and are
   available locally through `make lint`. Both sit in the `dev` dependency group, so the locked
   versions are what contributors and CI run. Ruff is configured at 100 columns with an explicit
