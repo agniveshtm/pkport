@@ -71,6 +71,11 @@ Sampled from `src/pkport/assets/logo.png`; these hex values are the brand.
   rows. Code blocks and kbd chips are the only filled surfaces.
 - **Facts strip:** a `dl` laid out as a hairline-ruled strip of mono label + value, used for
   build-generated facts (release, downloads). Not pills, not stat cards.
+- **Disclosure:** native `<details>` is the one expand/collapse primitive — FAQ answers, the
+  narrow-screen Contents drawer, and each changelog release. The summary is a hairline row with
+  a mono `+`/`−` marker; a changelog summary carries the release name, a mono note count and the
+  date, with the notes and the per-release GitHub link inside, and a release with no notes is a
+  plain row instead of an empty panel.
 - **Iconography:** none. The logo and the terminal captures are the only images. No emoji, no icon
   set, no illustrations.
 

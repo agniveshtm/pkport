@@ -108,6 +108,44 @@ def test_changelog_and_commits_are_baked_into_the_page(built):
     assert "chore: tidy up" in page
 
 
+def test_every_release_is_a_closed_disclosure(built):
+    page, _out, _facts = built
+
+    # both fixture releases carry notes, so each one is a disclosure, closed until clicked
+    assert page.count('<details class="log-entry">') == 2
+    assert '<details class="log-entry" open' not in page
+    # the summary row is the index: name, note count and date, no notes in it
+    for name, count in (("Release v1.2.3", "2 notes"), ("Release v0.9.0", "1 note")):
+        at = page.index(f'<h3 class="log-name">{name}</h3>')
+        summary = page[
+            page.rindex('<summary class="log-head">', 0, at) : page.index("</summary>", at)
+        ]
+        assert f'<h3 class="log-name">{name}</h3>' in summary, name
+        assert f'<span class="log-count">{count}</span>' in summary, name
+        assert "<time datetime=" in summary, name
+        assert "<li>" not in summary, "the notes must stay behind the disclosure"
+    # the notes and the per-release source link live in the opened body
+    assert '<ul class="log-body">' in page
+    assert "older release line" in page
+    assert "v0.9.0 on GitHub" in page
+
+
+def test_a_release_with_no_notes_is_a_plain_row(tmp_path: Path):
+    payload = site_fixture.github_payload()
+    payload["releases"][1]["body"] = ""
+    data = tmp_path / "payload.json"
+    data.write_text(json.dumps(payload), encoding="utf-8")
+
+    out = tmp_path / "_site"
+    build_site.build(out, TEMPLATE, data)
+    page = (out / "index.html").read_text(encoding="utf-8")
+
+    # nothing to open, so no disclosure and no empty panel
+    assert page.count('<details class="log-entry">') == 1
+    assert '<div class="log-entry log-plain">' in page
+    assert "no notes" in page
+
+
 def test_the_page_carries_no_placeholders_and_no_api_calls(built):
     page, _out, _facts = built
 

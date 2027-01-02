@@ -71,6 +71,7 @@ body {
 }
 a { color: var(--accent); text-underline-offset: 2px; }
 a:hover { text-decoration-thickness: 2px; }
+::selection { background: var(--accent); color: var(--accent-ink); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .skip-link {
   position: absolute; left: -9999px; top: 0;
@@ -245,6 +246,7 @@ th {
   text-transform: uppercase; letter-spacing: .09em;
 }
 td:first-child code { white-space: nowrap; }
+tbody tr:hover td { background: color-mix(in srgb, var(--accent) 8%, transparent); }
 
 .duo { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); column-gap: clamp(24px, 3vw, 48px); align-items: start; }
 .opt { min-width: 0; }
@@ -272,13 +274,18 @@ summary:hover { color: var(--accent); }
 details > div { padding: 0 0 14px; color: var(--muted); }
 details > div p { margin: 0; }
 
-.log-entry { border-top: 1px solid var(--border); padding: 14px 0 6px; margin: 0; }
-.log-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 4px; }
-.log-head h3 { margin: 0; font-size: 1rem; }
-.log-head time { color: var(--muted); font-family: var(--mono); font-size: 12.5px; margin-left: auto; }
-.log-tag { font-family: var(--mono); font-size: 13px; color: var(--accent); text-decoration: none; }
-.log-body { margin: 4px 0 0; padding-left: 18px; color: var(--muted); font-size: 14.5px; overflow-wrap: anywhere; max-width: 88ch; }
+/* Changelog: each release is one disclosure, and its summary row is the index. */
+.log-entry { border-top: 1px solid var(--border); padding: 0 0 4px; margin: 0; }
+.log-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-start; gap: 2px 12px; margin: 0; padding: 14px 0; font-weight: 600; }
+.log-head .log-name { margin: 0; font-size: 1rem; font-weight: 600; letter-spacing: -.005em; }
+.log-count { font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--muted); }
+.log-head time { color: var(--muted); font-family: var(--mono); font-size: 12.5px; font-weight: 400; margin-left: auto; }
+.log-plain .log-head { padding-bottom: 8px; }
+.log-body { margin: 0 0 10px; padding: 0 0 0 18px; color: var(--muted); font-size: 14.5px; overflow-wrap: anywhere; max-width: 88ch; }
 .log-body li { margin: 3px 0; }
+.log-source { margin: 0 0 14px; font-family: var(--mono); font-size: 12.5px; }
+.log-source a { text-decoration: none; }
+.log-source a:hover { text-decoration: underline; }
 .commits { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); column-gap: clamp(24px, 3vw, 48px); max-width: none; }
 .commit { display: flex; gap: 10px; font-family: var(--mono); font-size: 13px; padding: 7px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
 .commit .sha { color: var(--accent); text-decoration: none; flex: none; }
@@ -286,6 +293,8 @@ details > div p { margin: 0; }
 
 footer.foot { border-top: 1px solid var(--border); padding: 26px 0 44px; color: var(--muted); font-size: 14px; }
 footer.foot .bar { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
+footer.foot .to-top { color: var(--muted); text-decoration: none; }
+footer.foot .to-top:hover { color: var(--accent); text-decoration: underline; }
 </style>
 </head>
 <body>
@@ -635,7 +644,7 @@ pkport -l --protocol all          # both, with a PROTO column</code><button clas
 
   <section id="changelog">
     <h2>Changelog</h2>
-    <p class="lede">{{RELEASE_COUNT}} published releases, newest first, generated from GitHub at build time.</p>
+    <p class="lede">{{RELEASE_COUNT}} published releases, newest first, generated from GitHub at build time. Open a release to read its notes.</p>
     {{CHANGELOG_ENTRIES}}
 
     <h3>Recent commits <span class="muted">({{COMMIT_COUNT}})</span></h3>
@@ -650,6 +659,7 @@ pkport -l --protocol all          # both, with a PROTO column</code><button clas
   <div class="bar">
     <span>pkport {{VERSION_LABEL}} &middot; MIT License</span>
     <span>Built {{BUILD_DATE}} from the release and the repositories' own facts.</span>
+    <a class="to-top" href="#top">Back to top</a>
   </div>
 </footer>
 

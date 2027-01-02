@@ -155,8 +155,8 @@ def _human_size(size: object) -> str:
     return f"{number:.1f} GB"
 
 
-def _bullets(body: str) -> str:
-    """A release body as escaped list items: the page's own notes, not markup."""
+def _notes(body: str) -> list[str]:
+    """A release body as escaped notes: the page's own text, not markup."""
     items = []
     for raw in str(body or "").splitlines():
         line = raw.strip()
@@ -175,39 +175,61 @@ def _bullets(body: str) -> str:
             else:
                 rendered.append(_escape(part))
         items.append("".join(rendered))
-    if not items:
-        return ""
-    rows = "\n".join(f"    <li>{item}</li>" for item in items)
-    return f'<ul class="log-body">\n{rows}\n</ul>'
+    return items
 
 
 def _changelog(entries: list[dict]) -> str:
+    """One disclosure per release: the summary is the index, the notes open on click.
+
+    A release with nothing attached gets a plain row instead of a disclosure, so a
+    click can never open an empty panel.
+    """
     blocks = []
     for release in entries:
         name = release.get("name") or f"Version {release.get('tag_name', '')}"
         published = str(release.get("published_at", ""))
         url = str(release.get("html_url", ""))
         tag = str(release.get("tag_name", ""))
-        tag_html = (
-            f'<a class="log-tag" href="{_escape(url)}" rel="noopener">{_escape(tag)}</a>'
+        notes = _notes(release.get("body", ""))
+        count = len(notes)
+        count_text = f"{count} {'note' if count == 1 else 'notes'}" if count else "no notes"
+        head = [
+            f'    <h3 class="log-name">{_escape(name)}</h3>',
+            f'    <span class="log-count">{count_text}</span>',
+            f'    <time datetime="{_escape(published)}">{_escape(_human_date(published))}</time>',
+        ]
+        source = (
+            f'    <p class="log-source"><a href="{_escape(url)}" rel="noopener">'
+            f"{_escape(tag or name)} on GitHub</a></p>"
             if url
-            else f'<span class="log-tag">{_escape(tag)}</span>'
+            else ""
         )
-        blocks.append(
-            "\n".join(
-                [
-                    '<article class="log-entry">',
-                    '  <div class="log-head">',
-                    f"    <h3>{_escape(name)}</h3>",
-                    f"    {tag_html}",
-                    f'    <time datetime="{_escape(published)}">'
-                    f"{_escape(_human_date(published))}</time>",
-                    "  </div>",
-                    _bullets(release.get("body", "")),
-                    "</article>",
-                ]
-            )
-        )
+        if notes:
+            rows = [f"    <li>{item}</li>" for item in notes]
+            block = [
+                '<details class="log-entry">',
+                '  <summary class="log-head">',
+                *head,
+                "  </summary>",
+                '  <ul class="log-body">',
+                *rows,
+                "  </ul>",
+            ]
+            if source:
+                block.append(source)
+            block.append("</details>")
+            blocks.append("\n".join(block))
+            continue
+        block = [
+            '<div class="log-entry log-plain">',
+            '  <div class="log-head">',
+            *head,
+            "  </div>",
+        ]
+        if source:
+            block.append(source)
+        block.append("</div>")
+        blocks.append("\n".join(block))
     return "\n".join(block for block in blocks if block)
 
 
